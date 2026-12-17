@@ -9,12 +9,49 @@ public struct SDKCredentials: Sendable {
     public var installToken: String?
 }
 
+/// Why SNS refused a device API call: sns-proto's `SdkErrorReason`, as it
+/// travels in the refusal's `google.rpc.ErrorInfo` (APL-759). SNS only ever
+/// adds codes, so an unknown one is kept as is (and treated like no code
+/// the SDK acts on).
+public struct RefusalReason: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public var description: String { rawValue }
+
+    /// No usable device credential (no install token or app id, or a token
+    /// that isn't an `sni_` one).
+    public static let credentialsRequired = RefusalReason(rawValue: "CREDENTIALS_REQUIRED")
+    /// The call needs the install's token.
+    public static let installTokenRequired = RefusalReason(rawValue: "INSTALL_TOKEN_REQUIRED")
+    /// The install token is unknown or no longer valid.
+    public static let installTokenInvalid = RefusalReason(rawValue: "INSTALL_TOKEN_INVALID")
+    /// The install id is SNS's already and can't be claimed without its token.
+    public static let installExists = RefusalReason(rawValue: "INSTALL_EXISTS")
+    /// The install id isn't the token's install.
+    public static let installMismatch = RefusalReason(rawValue: "INSTALL_MISMATCH")
+    /// SNS doesn't know the app id.
+    public static let appUnknown = RefusalReason(rawValue: "APP_UNKNOWN")
+    /// The app id isn't the install token's app.
+    public static let appMismatch = RefusalReason(rawValue: "APP_MISMATCH")
+    /// A browser origin the app doesn't allow.
+    public static let originRefused = RefusalReason(rawValue: "ORIGIN_REFUSED")
+    /// Identify's identity token was refused.
+    public static let identityTokenRefused = RefusalReason(rawValue: "IDENTITY_TOKEN_REFUSED")
+    /// Too many requests: wait and retry.
+    public static let rateLimited = RefusalReason(rawValue: "RATE_LIMITED")
+
+    /// The `google.rpc.ErrorInfo` domain SNS's reasons come in.
+    public static let domain = "sns.appleby.cloud"
+}
+
 /// A device API call that failed.
 public enum SDKError: Error, Equatable, Sendable {
     /// The credentials were refused (401 / Unauthenticated), with SNS's
-    /// explanation: an unknown app id, an install id SNS already knows, or a
-    /// lost install token. `SNSCore.refused` decides what follows.
-    case unauthenticated(String)
+    /// explanation (an unknown app id, an install id SNS already knows, a
+    /// lost install token, …) and, from sns-api versions that send one, its
+    /// stable reason code. `SNSCore.refused` decides what follows, on the
+    /// code when there is one and on the explanation otherwise.
+    case unauthenticated(String, reason: RefusalReason?)
     /// The Keychain can't be read (before the device's first unlock): the
     /// call waits for a later launch or foreground.
     case keychainUnavailable
@@ -75,17 +112,27 @@ public final class ConnectTransport: SDKTransport {
     }
 
     /// Maps a Connect error. The message is SNS's explanation, which never
-    /// carries a credential.
+    /// carries a credential; the reason is SNS's `ErrorInfo` detail, if any.
     static func map(_ err: ConnectError) -> SDKError {
         switch err.code {
         case .unauthenticated:
-            return .unauthenticated(err.message ?? "unauthenticated")
+            return .unauthenticated(err.message ?? "unauthenticated", reason: reason(err))
         case .invalidArgument, .permissionDenied, .notFound, .failedPrecondition, .alreadyExists, .outOfRange,
              .unimplemented:
             return .rejected(err.message ?? "\(err.code)")
         default:
             return .unavailable(err.message ?? "\(err.code)")
         }
+    }
+
+    /// SNS's refusal reason: the `google.rpc.ErrorInfo` detail in SNS's
+    /// domain. nil from an sns-api that predates the codes.
+    static func reason(_ err: ConnectError) -> RefusalReason? {
+        let infos: [Google_Rpc_ErrorInfo] = err.unpackedDetails()
+        guard let info = infos.first(where: { $0.domain == RefusalReason.domain && !$0.reason.isEmpty }) else {
+            return nil
+        }
+        return RefusalReason(rawValue: info.reason)
     }
 
     public func reportState(_ req: Sns_V1_ReportStateRequest, _ creds: SDKCredentials) async throws

@@ -4,8 +4,20 @@ import SNSProto
 import XCTest
 
 /// A locked Keychain and refused installs: neither may mint install ids
-/// SNS then has to forget.
-final class InstallRecoveryTests: XCTestCase {
+/// SNS then has to forget. The refusals carry sns-api's reason codes
+/// (APL-759); `LegacyRefusalTests` runs them again without, as older
+/// sns-api builds answer.
+class InstallRecoveryTests: XCTestCase {
+    /// Whether the fake SNS sends reason codes with its refusals.
+    var sendReasons: Bool { true }
+
+    func harness(secure: MemorySecureStore = MemorySecureStore(), store: MemoryStore = MemoryStore(),
+                 appId: String = "sns_test_app") -> Harness {
+        let env = Harness(secure: secure, store: store, appId: appId)
+        env.sns.sendReasons = sendReasons
+        return env
+    }
+
     // MARK: - Keychain before first unlock
 
     func testLockedKeychainNeitherMintsNorReports() async throws {
@@ -72,7 +84,7 @@ final class InstallRecoveryTests: XCTestCase {
     // MARK: - Refusals
 
     func testUnknownAppIsAConfigurationErrorNotAReset() async throws {
-        let env = Harness(appId: "sns_test_wrong")
+        let env = harness(appId: "sns_test_wrong")
         await env.core.start()
         let installId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
 
@@ -90,7 +102,7 @@ final class InstallRecoveryTests: XCTestCase {
     }
 
     func testKnownInstallIdResetsOncePerProcess() async throws {
-        let env = Harness()
+        let env = harness()
         env.sns.everyIdKnown = true
         await env.core.start()
         XCTAssertEqual(env.sns.calls("ReportState").count, 2, "one reset, one retry")
@@ -103,14 +115,14 @@ final class InstallRecoveryTests: XCTestCase {
         XCTAssertEqual(env.lines.all.filter { $0.contains("starting a new install") }.count, 1)
 
         // A new process may try again.
-        let next = Harness(secure: env.secure, store: env.store)
+        let next = harness(secure: env.secure, store: env.store)
         await next.core.start()
         XCTAssertEqual(next.sns.calls("ReportState").count, 1)
         XCTAssertNotNil(env.secure.peek(SNSCore.Key.installToken))
     }
 
     func testRefusedInstallTokenStartsANewInstall() async throws {
-        let env = Harness()
+        let env = harness()
         await env.core.start()
         let oldId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
         env.sns.seed(oldId, token: "sni_test_revoked") // the stored token no longer opens it
@@ -130,7 +142,7 @@ final class InstallRecoveryTests: XCTestCase {
     }
 
     func testRefusedPushSubscriptionTokenStartsANewInstall() async throws {
-        let env = Harness()
+        let env = harness()
         await env.core.start()
         let oldId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
         env.sns.seed(oldId, token: "sni_test_revoked")
@@ -144,7 +156,7 @@ final class InstallRecoveryTests: XCTestCase {
     }
 
     func testRefusedIdentityTokenKeepsTheInstall() async throws {
-        let env = Harness()
+        let env = harness()
         await env.core.start()
         let installId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
         env.sns.refuseIdentity = true
@@ -152,11 +164,76 @@ final class InstallRecoveryTests: XCTestCase {
         do {
             try await env.core.identify(identityToken: CoreTests.jwt(sub: "user-1"))
             XCTFail("expected unauthenticated")
-        } catch SDKError.unauthenticated(let message) {
+        } catch SDKError.unauthenticated(let message, let reason) {
             XCTAssertTrue(message.hasPrefix("identity token refused"))
+            XCTAssertEqual(reason, sendReasons ? .identityTokenRefused : nil)
         }
         XCTAssertEqual(env.secure.peek(SNSCore.Key.installId), installId)
         XCTAssertEqual(env.secure.peek(SNSCore.Key.installToken), "sni_test_1")
         XCTAssertEqual(env.sns.calls("ReportState").count, 1)
     }
+
+    // MARK: - Reason codes (APL-759)
+
+    /// With a code, the code decides: reworded messages don't matter.
+    func testReasonCodeDecidesNotTheMessage() async throws {
+        let env = harness()
+        await env.core.start()
+        let oldId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
+
+        // The old reset message, but SNS says the identity token was refused.
+        env.sns.failures = [.unauthenticated(FakeSNS.msgBadToken, reason: .identityTokenRefused)]
+        do {
+            try await env.core.identify(identityToken: CoreTests.jwt(sub: "user-1"))
+            XCTFail("expected unauthenticated")
+        } catch SDKError.unauthenticated {}
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installId), oldId, "no reset on an identity token refusal")
+
+        // New wording SNS might use some day: the code still resets.
+        env.sns.failures = [.unauthenticated("reworded: this token is not valid", reason: .installTokenInvalid)]
+        do {
+            try await env.core.identify(identityToken: CoreTests.jwt(sub: "user-1"))
+            XCTFail("expected unauthenticated")
+        } catch SDKError.unauthenticated {}
+        XCTAssertNotEqual(env.secure.peek(SNSCore.Key.installId), oldId, "a refused install token resets")
+        XCTAssertEqual(env.lines.all.filter { $0.contains("starting a new install") }.count, 1)
+    }
+
+    /// A code this SDK doesn't know never resets, whatever the message says.
+    func testUnknownReasonCodeNeverResets() async throws {
+        let env = harness()
+        await env.core.start()
+        let installId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
+        env.sns.failures = [.unauthenticated(FakeSNS.msgBadToken, reason: RefusalReason(rawValue: "SOMETHING_NEW"))]
+        do {
+            try await env.core.identify(identityToken: CoreTests.jwt(sub: "user-1"))
+            XCTFail("expected unauthenticated")
+        } catch SDKError.unauthenticated(_, let reason) {
+            XCTAssertEqual(reason?.rawValue, "SOMETHING_NEW")
+        }
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installId), installId)
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installToken), "sni_test_1")
+    }
+
+    /// APP_UNKNOWN is a configuration error even when the message changes.
+    func testAppUnknownCodeIsAConfigurationError() async throws {
+        let env = harness()
+        env.sns.failures = [.unauthenticated("reworded", reason: .appUnknown)]
+        await env.core.start()
+        XCTAssertEqual(env.lines.all.filter { $0.contains("doesn't know this app id") }.count, 1)
+        XCTAssertFalse(env.lines.all.contains { $0.contains("starting a new install") })
+        await env.core.foreground()
+        XCTAssertEqual(env.sns.calls("ReportState").count, 1, "nothing more is sent")
+    }
+}
+
+/// The refusal tests against an sns-api that sends no reason codes: the
+/// SDK falls back to the message text (sns-swift#3's rules).
+final class LegacyRefusalTests: InstallRecoveryTests {
+    override var sendReasons: Bool { false }
+
+    // The code-only tests mean nothing without codes.
+    override func testReasonCodeDecidesNotTheMessage() async throws {}
+    override func testUnknownReasonCodeNeverResets() async throws {}
+    override func testAppUnknownCodeIsAConfigurationError() async throws {}
 }

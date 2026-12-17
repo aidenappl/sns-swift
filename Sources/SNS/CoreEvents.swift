@@ -152,8 +152,8 @@ extension SNSCore {
             deps.queue.remove(batch.ids)
             deps.log.error("an event batch was refused by SNS and dropped: \(message)")
             return true
-        } catch SDKError.unauthenticated(let message) {
-            if refused(message, hadToken: true) {
+        } catch SDKError.unauthenticated(let message, let reason) {
+            if refused(message, reason: reason, hadToken: true) {
                 // A new install; events about the old install's deliveries
                 // will be refused by position and dropped.
                 try? await reportNow(force: true)
