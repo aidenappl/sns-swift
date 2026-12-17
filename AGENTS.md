@@ -19,9 +19,13 @@ the protos are `aidenappl/sns-proto`.
 | `Sources/SNS/Transport.swift` | `SDKTransport` and `ConnectTransport` (Connect, binary protobuf, URLSession); `SDKError`. |
 | `Sources/SNS/Keychain.swift` | `KeychainStore`. |
 | `Sources/SNS/AppleDevice.swift` | iOS only: UIDevice, `UNUserNotificationCenter`, the lifecycle observers. |
-| `Sources/SNS/Identifiers.swift` | UUIDv7, reading an identity token's `sub`. |
+| `Sources/SNS/CoreEvents.swift` | `SNSCore` events: recording interactions and outcomes, flushing in batches, backoff; `FlushScheduler`. |
+| `Sources/SNS/EventQueue.swift` | `EventQueue` (one file per event on disk), `EventBatch` (100 + 100), `Backoff`. |
+| `Sources/SNS/Notifications.swift` | `SNSPayload` (the `sns` block), `SNSNotificationEvent`, the listener registry. |
+| `Sources/SNS/NotificationDelegate.swift` | `SNSNotificationDelegate` and `SNS.handle(_:)`: UserNotifications glue, no swizzling. |
+| `Sources/SNS/Identifiers.swift` | UUIDv7 (monotonic within a millisecond), reading an identity token's `sub`. |
 | `Sources/SNS/PrivacyInfo.xcprivacy` | The privacy manifest. Update it when the SDK collects something new. |
-| `Tests/SNSTests/` | XCTest on macOS against fakes (`Fakes.swift`): `FakeSNS` enforces the device API's credential rules. |
+| `Tests/SNSTests/` | XCTest on macOS against fakes (`Fakes.swift`): `FakeSNS` enforces the device API's credential and TrackEvents rules; `ManualScheduler` runs timers by hand. |
 
 ## Rules
 
@@ -38,15 +42,52 @@ the protos are `aidenappl/sns-proto`.
   shared access group); everything else in `DefaultsStore` (the App Group's
   when set). The Keychain survives a reinstall and defaults don't: that is
   how a reinstall is detected (`SNSCore.start`).
+- **Never mint on an unreadable Keychain.** `SecureStore.string(for:)`
+  returns nil only for "no such item" and throws `SecureStoreUnavailable`
+  when the Keychain can't answer (`errSecInteractionNotAllowed` before the
+  first unlock, e.g. a background push launch). The core then skips the
+  report or subscription and retries on the next foreground; it never mints
+  an install id it couldn't check for, which would orphan the real install.
 - **Install rules (the device API).** Only `ReportState` may go without a
   token, and only to create an install. Every other call carries
-  `Authorization: Bearer sni_…` and the matching `install_id`. An
-  `unauthenticated` answer means start a new install id (`resetInstall`),
-  once. Only the app creates installs; extensions only read the token.
+  `Authorization: Bearer sni_…` and the matching `install_id`. Only the app
+  creates installs; extensions only read the token.
+- **Refusals (`SNSCore.refused`).** An `unauthenticated` answer starts a new
+  install id only when the request carried an install token (except
+  `identity token refused: …`, which is the app's JWT, not the install), or
+  when SNS says the install id `already exists`; and at most once per
+  process. `unknown app id in X-SNS-App` is a configuration error: logged
+  once, nothing more sent in that process, and the install id kept. The
+  matching relies on sns-api's messages (`middleware/sdk.middleware.go`,
+  `services/sdk.service.go`); keep `FakeSNS` in step with them.
 - **One call at a time.** `SNSCore.serial` runs SNS calls in order so two
   triggers can't both create an install.
 - **Test fixtures** use `sns_test_…`/`sni_test_…` values and JWTs built at run
-  time (`CoreTests.jwt`), never realistic credentials.
+  time (`CoreTests.jwt`), never realistic credentials. Tests that queue
+  events use `EventTests.harness()`, which removes the queue directory.
+- **Events (`CoreEvents.swift`).** Interactions are recorded only for SNS
+  notifications (`SNSPayload`: `sns.v == 1` and a UUID `sns.d`); a text
+  reply's text goes to the app's listeners and never into the queue or a
+  request. Every event is written to `EventQueue` before any send, then
+  flushed: a debounce after each event, and forced in the foreground, in the
+  background, and once an install is created. A batch is at most 100
+  interactions and 100 outcomes (TrackEvents refuses more), oldest first.
+  Outcomes match sns-api's rules: a 1-128 character name, a finite value
+  and a UUID message id. The SDK refuses others itself (`misuse`).
+- **Settling a batch.** A sent batch leaves the queue whatever SNS answered:
+  accepted, duplicates and rejections by position (logged as a count and
+  the distinct reasons, which carry no ids) alike. A wholly refused batch
+  (`rejected`) is dropped too. Network failures, 5xx and a refused install
+  token keep the batch and back off (`Backoff`: 5 s doubling to 30 min,
+  ±20%); a forced flush ignores the backoff. Resending is safe because SNS
+  dedupes by event id.
+- **The queue is shared across processes.** One file per event id, written
+  to a temporary file and hard-linked into place (atomic, never
+  overwrites), so the app and the notification service extension can both
+  add without locks. Only the app reads and removes. File names are
+  UUIDv7s, which sort by time; `UUIDv7` counts up within a millisecond to
+  keep that order. Events older than 7 days, unreadable files and the
+  oldest beyond 1,000 are deleted when the queue is read.
 
 ## Regenerating the client
 
@@ -68,10 +109,16 @@ compiles the UIKit code.
 
 ## Gaps
 
-- `languages` is collected (`DeviceSnapshot.languages`) but sns.v1's
-  `DeviceInfo` has no field for it yet, so it is not sent.
-- Event tracking (opened, actions, outcomes, the durable queue) and the
-  notification service extension are later APL-629 work.
+- **Languages are not reported.** sns.v1's `DeviceInfo` has no field for
+  them, and the locale is enough for now, so the SDK doesn't collect them.
+- **The push environment rides on `UpsertSubscription.environment`**
+  (from `embedded.mobileprovision`), not on `DeviceInfo`, which has no
+  field for it. That is by design: the environment belongs to the token.
+- **Before `SNS.configure`, nothing is recorded.** A notification response
+  that arrives first is passed to listeners but not queued; the README
+  has apps configure before installing the delegate.
+- The notification service extension (media, categories, received
+  receipts through `EventQueue`, the badge counter) is later APL-629 work.
 
 ## Releases
 

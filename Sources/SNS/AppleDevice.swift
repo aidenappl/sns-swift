@@ -23,7 +23,6 @@ struct AppleDevice: DeviceEnvironment {
         snap.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         snap.appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         snap.locale = Locale.current.identifier(.bcp47)
-        snap.languages = Locale.preferredLanguages
         snap.timezone = TimeZone.current.identifier
         snap.pushEnvironment = Self.pushEnvironment
         return snap

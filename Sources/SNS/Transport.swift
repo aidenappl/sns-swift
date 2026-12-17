@@ -11,10 +11,16 @@ public struct SDKCredentials: Sendable {
 
 /// A device API call that failed.
 public enum SDKError: Error, Equatable, Sendable {
-    /// The credentials were refused (401 / Unauthenticated): for an install
-    /// token, the install is gone or the token lost, so the SDK starts a new
-    /// install id.
-    case unauthenticated
+    /// The credentials were refused (401 / Unauthenticated), with SNS's
+    /// explanation: an unknown app id, an install id SNS already knows, or a
+    /// lost install token. `SNSCore.refused` decides what follows.
+    case unauthenticated(String)
+    /// The Keychain can't be read (before the device's first unlock): the
+    /// call waits for a later launch or foreground.
+    case keychainUnavailable
+    /// SNS doesn't know the app id given to `SNS.configure`: nothing is sent
+    /// until the app is configured with the right one.
+    case unknownApp
     /// The request itself was refused (400 / InvalidArgument and the like):
     /// retrying the same request will not help.
     case rejected(String)
@@ -73,7 +79,7 @@ public final class ConnectTransport: SDKTransport {
     static func map(_ err: ConnectError) -> SDKError {
         switch err.code {
         case .unauthenticated:
-            return .unauthenticated
+            return .unauthenticated(err.message ?? "unauthenticated")
         case .invalidArgument, .permissionDenied, .notFound, .failedPrecondition, .alreadyExists, .outOfRange,
              .unimplemented:
             return .rejected(err.message ?? "\(err.code)")

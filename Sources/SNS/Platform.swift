@@ -8,9 +8,21 @@ import SNSProto
 /// Secrets: the install id and the `sni_` install token. The Keychain on
 /// iOS, shared with the app's extensions through its access group, so the
 /// install id survives a reinstall.
+///
+/// Reads tell "not there" (nil) apart from "can't tell" (a thrown
+/// `SecureStoreUnavailable`, e.g. before the device's first unlock). The
+/// core mints an install id only on a definite nil.
 public protocol SecureStore: Sendable {
-    func string(for key: String) -> String?
-    func set(_ value: String?, for key: String)
+    func string(for key: String) throws -> String?
+    func set(_ value: String?, for key: String) throws
+}
+
+/// The secure store can't be read or written right now (the Keychain
+/// before first unlock, or another Keychain failure). `status` is the
+/// OSStatus, when there is one.
+public struct SecureStoreUnavailable: Error, Equatable, Sendable {
+    public var status: Int32
+    public init(status: Int32) { self.status = status }
 }
 
 /// Non-secret state: pending sessions, what was last reported, the
@@ -40,9 +52,6 @@ public struct DeviceSnapshot: Equatable, Sendable {
     public var appVersion = ""
     public var appBuild = ""
     public var locale = ""
-    /// The user's preferred languages, most preferred first. sns.v1's
-    /// `DeviceInfo` has no field for them yet, so they are not sent.
-    public var languages: [String] = []
     public var timezone = ""
     /// The IDFV. Sent as `vendor_id`; SNS keeps only a salted hash.
     public var vendorId: String?

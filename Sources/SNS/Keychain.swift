@@ -38,33 +38,47 @@ public struct KeychainStore: SecureStore {
         return query
     }
 
-    public func string(for key: String) -> String? {
+    /// The item, nil when there is none, or `SecureStoreUnavailable` when
+    /// the Keychain can't say (`errSecInteractionNotAllowed` before first
+    /// unlock, or any other failure): never nil for "couldn't read".
+    public func string(for key: String) throws -> String? {
         var query = query(key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else {
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data else { throw SecureStoreUnavailable(status: status) }
+            return String(data: data, encoding: .utf8)
+        case errSecItemNotFound:
             return nil
+        default:
+            throw SecureStoreUnavailable(status: status)
         }
-        return String(data: data, encoding: .utf8)
     }
 
-    public func set(_ value: String?, for key: String) {
+    public func set(_ value: String?, for key: String) throws {
         let base = query(key)
         guard let value else {
-            SecItemDelete(base as CFDictionary)
+            let status = SecItemDelete(base as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw SecureStoreUnavailable(status: status)
+            }
             return
         }
-        let data = Data(value.utf8)
         let update: [String: Any] = [
-            kSecValueData as String: data,
+            kSecValueData as String: Data(value.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        if SecItemUpdate(base as CFDictionary, update as CFDictionary) == errSecItemNotFound {
+        var status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
             var add = base
             add.merge(update) { _, new in new }
-            SecItemAdd(add as CFDictionary, nil)
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else {
+            throw SecureStoreUnavailable(status: status)
         }
     }
 }
