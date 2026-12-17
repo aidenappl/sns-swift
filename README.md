@@ -141,7 +141,10 @@ try await SNS.resetBadge()
 Calls before `SNS.configure` throw `SDKError.misuse`. Network failures
 throw `SDKError.unavailable`; the SDK retries state reports on its own.
 An app id SNS doesn't know is logged once as a configuration error, and
-nothing more is sent until the app ships with the right one.
+nothing more is sent until the app ships with the right one. A refused
+call throws `SDKError.unauthenticated(message, reason:)`; `reason` is SNS's
+stable code (`RefusalReason`, such as `.identityTokenRefused`) when SNS
+sends one, so branch on it rather than on the message.
 
 ## Notification interactions
 
@@ -234,7 +237,9 @@ through untouched):
 | Sender | Makes a communication notification (the sender's name and avatar) from `sns.sender`, or from `sender(for:payload:)`. |
 
 It works within 25 seconds (`timeBudget`); if the system's time runs out
-first, the most complete content so far is shown. The interruption level,
+first, the most complete content so far is shown. Downloaded media waits
+in the extension's temporary directory as `sns-media-*` files; each run
+first deletes the ones older than 10 minutes. The interruption level,
 relevance score, thread id and summary argument SNS sent are kept.
 
 ### Add it
