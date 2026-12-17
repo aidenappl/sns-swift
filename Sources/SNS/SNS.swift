@@ -64,9 +64,14 @@ public enum SNS {
     public static func configure(appId: String, baseURL: URL = productionURL, options: SNSOptions = SNSOptions()) {
         let log = options.logHandler.map { handler in SNSLog { _, message in handler(message) } } ?? .system
         #if canImport(UIKit)
-        let environment: DeviceEnvironment = AppleDevice {
-            await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
-        }
+        let environment: DeviceEnvironment = AppleDevice(
+            register: { await MainActor.run { UIApplication.shared.registerForRemoteNotifications() } },
+            legacyBadge: { count in
+                if #unavailable(iOS 16) {
+                    await AppleDevice.setApplicationBadge(count)
+                }
+            }
+        )
         #else
         let environment: DeviceEnvironment = HeadlessDevice()
         #endif
@@ -233,7 +238,7 @@ struct HeadlessDevice: DeviceEnvironment {
         snap.osVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         snap.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         snap.appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        snap.locale = Locale.current.identifier(.bcp47)
+        snap.locale = LocaleTag.current()
         snap.timezone = TimeZone.current.identifier
         return snap
     }

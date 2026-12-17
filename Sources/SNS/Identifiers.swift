@@ -65,3 +65,24 @@ enum IdentityToken {
         return sub
     }
 }
+
+/// The device's locale as a BCP 47 tag ("en-US", "zh-Hans-CN"), what
+/// `DeviceInfo.locale` carries.
+enum LocaleTag {
+    static func current() -> String {
+        if #available(iOS 16, macOS 13, *) {
+            return Locale.current.identifier(.bcp47)
+        }
+        return fromLegacy(Locale.current.identifier)
+    }
+
+    /// iOS 15 has no `identifier(.bcp47)`: its identifier is ICU's
+    /// ("en_US", "en_US@calendar=japanese"). Keywords are dropped and
+    /// underscores become hyphens, which gives iOS 16's tag for a language
+    /// and region (iOS 16 also drops a script that is the region's default,
+    /// "zh-Hans-CN" becoming "zh-CN"; this keeps it).
+    static func fromLegacy(_ identifier: String) -> String {
+        let base = identifier.split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""
+        return base.replacingOccurrences(of: "_", with: "-")
+    }
+}

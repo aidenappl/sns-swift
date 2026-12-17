@@ -7,8 +7,8 @@ the device (model, OS, app version, locale, timezone, notification
 permission and settings), records sessions, and hands SNS the APNs token,
 so SNS can target and send to the app's users.
 
-- iOS 16+ (the package also builds on macOS 13+, where its core is tested).
-- Swift Package Manager. MIT licensed.
+- iOS 15+ (the package also builds on macOS 13+, where its core is tested).
+- Swift Package Manager or CocoaPods (for React Native apps). MIT licensed.
 
 ## Install
 
@@ -21,11 +21,60 @@ or in `Package.swift`:
 .target(name: "MyApp", dependencies: [.product(name: "SNS", package: "sns-swift")]),
 ```
 
+Or with CocoaPods: see [CocoaPods](#cocoapods).
+
 In the app target's Signing & Capabilities, add **Push Notifications**. If
 you will add the notification service extension (rich media, buttons,
 badges, delivery receipts), also add one **App Group** to both the app and
 the extension now, so the badge counter and the event queue are shared
 from the first launch. See [Notification service extension](#notification-service-extension).
+
+### CocoaPods
+
+For apps that build with CocoaPods, such as bare React Native apps
+(`use_frameworks!`, static or dynamic). `SNS.podspec` is not on CocoaPods
+trunk; take it from this repo at a release tag. Add it to the app target and,
+if you have one, the notification service extension target:
+
+```ruby
+sns = { :git => 'https://github.com/aidenappl/sns-swift.git', :tag => 'v0.1.0' }
+# Connect-Swift's last CocoaPods trunk release (1.2.1) is older than SNS
+# needs; take 1.2.3 from its repo. SwiftProtobuf comes from trunk.
+connect = { :git => 'https://github.com/connectrpc/connect-swift.git', :tag => '1.2.3' }
+
+target 'MyApp' do
+  pod 'SNS', sns
+  pod 'Connect-Swift', connect
+end
+
+target 'MyAppNotificationService' do
+  pod 'SNS', sns
+  pod 'Connect-Swift', connect
+end
+```
+
+- Use `pod 'SNS'` (the whole SDK) in both targets: CocoaPods then builds
+  SNS once, extension-safe, for both. An app with no extension may use
+  `pod 'SNS/Core'`; `SNS/NotificationService` is `SNSNotificationService`.
+- Xcode 27 refuses to build pods whose deployment target is below iOS 15,
+  which Connect-Swift (12) and SwiftProtobuf (11) declare. Raise them in
+  `post_install` (React Native apps often already do):
+
+```ruby
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
+      end
+    end
+  end
+end
+```
+
+Then `pod install`, and `import SNS` as with SwiftPM. Everything below
+applies unchanged; for the extension, step 1 of [Add it](#add-it) is the
+`pod` line instead of Frameworks and Libraries.
 
 ## Set up
 
@@ -192,7 +241,8 @@ relevance score, thread id and summary argument SNS sent are kept.
 
 1. File → New → Target → **Notification Service Extension**. In the new
    target's General tab, add the `SNS` library under Frameworks and
-   Libraries.
+   Libraries (with CocoaPods, add `pod 'SNS'` to the extension's target
+   instead: [CocoaPods](#cocoapods)).
 2. Give the app and the extension the same **App Group**
    (`group.com.example.app`) and pass it to `SNS.configure`:
    `SNSOptions(appGroup: "group.com.example.app")`. Without it there are no
@@ -290,6 +340,7 @@ own state, and `1C8F.1`, the App Group shared with the extension).
 ```sh
 swift test                                                       # the core, on macOS
 xcodebuild -scheme SNS -destination 'generic/platform=iOS' build # the iOS build
+scripts/pod-lint.sh                                              # SNS.podspec (CocoaPods)
 ```
 
 [`Examples/SNSSample`](Examples/SNSSample) is a minimal app and notification

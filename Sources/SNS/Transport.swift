@@ -1,6 +1,8 @@
 import Connect
 import Foundation
-import SNSProto
+#if canImport(SNSProto)
+import SNSProto // SwiftPM. CocoaPods compiles the generated code into SNS itself.
+#endif
 
 /// The device API's credentials, sent outside the messages: `X-SNS-App`
 /// always, and `Authorization: Bearer sni_…` once the install has a token.
