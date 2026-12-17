@@ -78,7 +78,9 @@ public enum SNS {
             clock: SystemClock(),
             environment: environment,
             log: log,
-            sdkVersion: sdkVersion
+            sdkVersion: sdkVersion,
+            queue: EventQueue(directory: EventQueue.defaultDirectory(appGroup: options.appGroup)),
+            scheduler: TaskScheduler()
         ))
         guard current.setIfNil(core) else {
             log.error("SNS.configure was called twice: the first configuration stays")
@@ -90,6 +92,50 @@ public enum SNS {
             Lifecycle.observe(core)
         }
         #endif
+    }
+
+    // MARK: - Notification interactions and outcomes
+
+    static let listeners = Listeners()
+
+    /// Calls `listener` (on the main actor) for every notification the user
+    /// opens, acts on, replies to or dismisses, and for every one shown in
+    /// the foreground, once SNS's delegate (`SNS.notificationDelegate`) or
+    /// `SNS.handle(_:)` sees it. Notifications that aren't SNS's are passed
+    /// too, with a nil `payload`.
+    @discardableResult
+    public static func addNotificationListener(
+        _ listener: @escaping @MainActor (SNSNotificationEvent) -> Void
+    ) -> SNSListenerToken {
+        listeners.add(listener)
+    }
+
+    public static func removeNotificationListener(_ token: SNSListenerToken) {
+        listeners.remove(token)
+    }
+
+    /// Records an interaction and tells the listeners. SNS's delegate calls
+    /// it; an app with its own `UNUserNotificationCenterDelegate` calls the
+    /// `SNS.handle` helpers instead.
+    static func received(_ event: SNSNotificationEvent) {
+        if let core = try? core {
+            Task { await core.record(event) }
+        }
+        Task { @MainActor in listeners.notify(event) }
+    }
+
+    /// Records an outcome: a conversion you care about (a purchase, a
+    /// sign-up), attributed to the notifications that led to it. `name` is
+    /// 1-128 characters; `messageId` (an SNS message id) attributes it to
+    /// one message directly. Queued on the device and sent in batches.
+    public static func trackOutcome(name: String, value: Double? = nil, messageId: String? = nil) async throws {
+        try await core.trackOutcome(name: name, value: value, messageId: messageId)
+    }
+
+    /// Sends queued events now (they also go in the foreground, in the
+    /// background and a moment after each event).
+    public static func flush() async throws {
+        try await core.flushEvents(force: true)
     }
 
     /// The install id: SNS's id for this app on this device (a UUID). It
@@ -158,6 +204,13 @@ final class Locked<Value>: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return stored
+    }
+
+    /// Changes the value under the lock and returns what `change` returns.
+    func update<T>(_ change: (inout Value) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return change(&stored)
     }
 
     /// Sets the value if it is nil; reports whether it did.

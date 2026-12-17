@@ -187,7 +187,56 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
         -> Sns_V1_TrackEventsResponse {
         try record("TrackEvents", creds, req)
         try check(req.installID, creds)
-        return Sns_V1_TrackEventsResponse()
+        guard req.interactions.count <= 100, req.outcomes.count <= 100 else {
+            throw SDKError.rejected("at most 100 interactions and 100 outcomes per call")
+        }
+        let res: Sns_V1_TrackEventsResponse = lock.withLock {
+            var res = Sns_V1_TrackEventsResponse()
+            func tally(_ list: String, _ index: Int, _ id: String, refused: String?) {
+                if let refused {
+                    var rejection = Sns_V1_TrackEventsRejection()
+                    rejection.list = list
+                    rejection.index = Int32(index)
+                    rejection.reason = refused
+                    res.rejected.append(rejection)
+                } else if storedEvents.insert(id).inserted {
+                    res.accepted += 1
+                } else {
+                    res.duplicates += 1
+                }
+            }
+            for (index, event) in req.interactions.enumerated() {
+                let foreign = foreignDeliveries.contains(event.deliveryID)
+                tally("interactions", index, event.id,
+                      refused: foreign ? "delivery_id is not a delivery to this install" : nil)
+            }
+            for (index, event) in req.outcomes.enumerated() {
+                tally("outcomes", index, event.id, refused: nil)
+            }
+            return res
+        }
+        if loseResponse {
+            loseResponse = false
+            throw SDKError.unavailable("the response was lost")
+        }
+        return res
+    }
+
+    /// The next TrackEvents is recorded but its answer never arrives.
+    var loseResponse = false
+
+    /// TrackEvents: event ids SNS recorded, delivery ids that aren't this
+    /// install's.
+    private(set) var storedEvents: Set<String> = []
+    var foreignDeliveries: Set<String> = []
+
+    /// Every event sent in TrackEvents, in order.
+    var sentInteractions: [Sns_V1_InteractionEvent] {
+        calls("TrackEvents").flatMap { ($0.message as? Sns_V1_TrackEventsRequest)?.interactions ?? [] }
+    }
+
+    var sentOutcomes: [Sns_V1_OutcomeEvent] {
+        calls("TrackEvents").flatMap { ($0.message as? Sns_V1_TrackEventsRequest)?.outcomes ?? [] }
     }
 
     func resetBadge(_ req: Sns_V1_ResetBadgeRequest, _ creds: SDKCredentials) async throws {
@@ -204,16 +253,43 @@ struct Harness {
     let clock = FakeClock()
     let device = FakeDevice()
     let lines = LogLines()
+    let scheduler = ManualScheduler()
+    let queue: EventQueue
     let core: SNSCore
 
+    /// `queueDirectory` defaults to a fresh temporary directory; tests that
+    /// queue events remove it (`EventTests.harness`).
     init(secure: MemorySecureStore = MemorySecureStore(), store: MemoryStore = MemoryStore(),
-         appId: String = "sns_test_app") {
+         appId: String = "sns_test_app", queueDirectory: URL? = nil) {
         self.secure = secure
         self.store = store
         let lines = self.lines
+        queue = EventQueue(directory: queueDirectory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("sns-swift-tests-" + UUID().uuidString, isDirectory: true))
         core = SNSCore(.init(appId: appId, transport: sns, secure: secure, store: store, clock: clock,
                              environment: device, log: SNSLog { _, line in lines.append(line) },
-                             sdkVersion: "0.1.0-test"))
+                             sdkVersion: "0.1.0-test", queue: queue, scheduler: scheduler))
+    }
+}
+
+/// Keeps scheduled work for the test to run.
+final class ManualScheduler: FlushScheduler, @unchecked Sendable {
+    private let lock = NSLock()
+    private var work: [(delay: TimeInterval, run: @Sendable () async -> Void)] = []
+
+    func schedule(after seconds: TimeInterval, _ run: @escaping @Sendable () async -> Void) {
+        lock.withLock { work.append((seconds, run)) }
+    }
+
+    var delays: [TimeInterval] { lock.withLock { work.map(\.delay) } }
+
+    /// Runs the oldest scheduled work; false when there is none.
+    @discardableResult
+    func runNext() async -> Bool {
+        let next: (@Sendable () async -> Void)? = lock.withLock { work.isEmpty ? nil : work.removeFirst().run }
+        guard let next else { return false }
+        await next()
+        return true
     }
 }
 

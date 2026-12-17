@@ -17,6 +17,8 @@ actor SNSCore {
         var environment: DeviceEnvironment
         var log: SNSLog
         var sdkVersion: String
+        var queue: EventQueue
+        var scheduler: FlushScheduler
     }
 
     // Keychain keys (secure) and defaults keys (store).
@@ -38,13 +40,17 @@ actor SNSCore {
     static let sessionsPerReport = 100
     static let sessionMaxSeconds: Int64 = 86_400
 
-    private let deps: Dependencies
+    let deps: Dependencies
     private var tail: Task<Void, Never>?
     /// The install was reset in this process: never twice, so a refusal that
     /// a new install doesn't cure can't churn install ids.
     private var resetThisProcess = false
     /// SNS doesn't know the configured app id: nothing more is sent.
-    private var appUnknown = false
+    private(set) var appUnknown = false
+    /// The event queue's flush state (CoreEvents.swift).
+    var flushFailures = 0
+    var retryAt: Date?
+    var flushScheduled = false
 
     init(_ deps: Dependencies) {
         self.deps = deps
@@ -83,7 +89,7 @@ actor SNSCore {
         return id
     }
 
-    private func credentials() throws -> SDKCredentials {
+    func credentials() throws -> SDKCredentials {
         SDKCredentials(appId: deps.appId, installToken: try readSecure(Key.installToken))
     }
 
@@ -96,7 +102,7 @@ actor SNSCore {
     ///   install token: a new install id, at most once per process;
     /// - a refused identity token, or anything else: not the install's
     ///   fault, so no reset.
-    private func refused(_ message: String, hadToken: Bool) -> Bool {
+    func refused(_ message: String, hadToken: Bool) -> Bool {
         if !hadToken && message.contains("unknown app id") {
             if !appUnknown {
                 deps.log.error("SNS doesn't know this app id: check SNS.configure(appId:). Nothing is sent until it is fixed")
@@ -127,7 +133,7 @@ actor SNSCore {
     }
 
     /// Runs op after every earlier one finished, in order.
-    private func serial<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    func serial<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let previous = tail
         let task = Task {
             _ = await previous?.value
@@ -155,6 +161,7 @@ actor SNSCore {
         }
         deps.store.set(nil, for: Key.openSession)
         await report(force: true)
+        await flushEvents(force: true)
         let status = await deps.environment.permission().status
         if [.authorized, .provisional, .ephemeral].contains(status) {
             await deps.environment.registerForRemoteNotifications()
@@ -172,6 +179,7 @@ actor SNSCore {
         }
         await report(force: false)
         _ = try? await serial { [self] in try await self.upsertNow() }
+        await flushEvents(force: true)
     }
 
     /// The app went to the background: the session ends and is reported.
@@ -185,6 +193,7 @@ actor SNSCore {
             deps.store.set(nil, for: Key.openSession)
         }
         await report(force: false)
+        await flushEvents(force: true)
     }
 
     // MARK: - State
@@ -196,7 +205,7 @@ actor SNSCore {
         _ = try? await serial { [self] in try await self.reportNow(force: force) }
     }
 
-    private func reportNow(force: Bool) async throws {
+    func reportNow(force: Bool) async throws {
         if appUnknown {
             throw SDKError.unknownApp
         }
@@ -264,9 +273,10 @@ actor SNSCore {
         save(fingerprint, Key.reported)
         let sent = Set(batch.map(\.id))
         save(sessions.filter { !sent.contains($0.id) }, Key.pendingSessions)
-        // A new install has no subscription yet.
+        // A new install has no subscription yet, and events may be waiting.
         if !res.installToken.isEmpty {
             try? await upsertNow()
+            await flushNow(force: true)
         }
     }
 
