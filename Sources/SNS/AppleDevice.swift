@@ -8,6 +8,10 @@ struct AppleDevice: DeviceEnvironment {
     /// Starts APNs registration. `UIApplication.shared` is unavailable in
     /// app extensions, so `SNS.configure` (app only) hands it in.
     var register: @Sendable () async -> Void = {}
+    /// Sets the app icon's badge before iOS 16, which has no
+    /// `UNUserNotificationCenter.setBadgeCount`. The fallback needs
+    /// `UIApplication.shared`, so `SNS.configure` (app only) hands it in too.
+    var legacyBadge: @Sendable (Int) async -> Void = { _ in }
 
     func device() async -> DeviceSnapshot {
         var snap = DeviceSnapshot()
@@ -22,7 +26,7 @@ struct AppleDevice: DeviceEnvironment {
         snap.vendorId = vendorId
         snap.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         snap.appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        snap.locale = Locale.current.identifier(.bcp47)
+        snap.locale = LocaleTag.current()
         snap.timezone = TimeZone.current.identifier
         snap.pushEnvironment = Self.pushEnvironment
         return snap
@@ -82,7 +86,20 @@ struct AppleDevice: DeviceEnvironment {
     }
 
     func setBadge(_ count: Int) async {
-        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        if #available(iOS 16, *) {
+            try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        } else {
+            await legacyBadge(count)
+        }
+    }
+
+    /// The iOS 15 badge: `applicationIconBadgeNumber`, deprecated since iOS
+    /// 17 and never reached there (`setBadge` uses `setBadgeCount` from 16).
+    @available(iOS, introduced: 15, deprecated: 16, message: "iOS 15 only: use setBadgeCount")
+    @available(iOSApplicationExtension, unavailable)
+    @MainActor
+    static func setApplicationBadge(_ count: Int) {
+        UIApplication.shared.applicationIconBadgeNumber = count
     }
 
     static func snapshot(_ settings: UNNotificationSettings) -> PermissionSnapshot {

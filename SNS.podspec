@@ -30,7 +30,7 @@ Pod::Spec.new do |s|
 
   s.module_name   = 'SNS'
   s.swift_versions = ['5.0']
-  s.ios.deployment_target = '16.0'
+  s.ios.deployment_target = '15.0'
 
   # SNS is extension-safe (the sample's extension builds it with this on), so
   # one build serves both the app and its notification service extension.
