@@ -1,0 +1,189 @@
+import Foundation
+@testable import SNS
+import SNSProto
+
+/// In-memory Keychain.
+final class MemorySecureStore: SecureStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+
+    func string(for key: String) -> String? { lock.withLock { values[key] } }
+    func set(_ value: String?, for key: String) { lock.withLock { values[key] = value } }
+}
+
+/// In-memory defaults. `wipe` is what a reinstall does to them.
+final class MemoryStore: KeyValueStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+
+    func data(for key: String) -> Data? { lock.withLock { values[key] } }
+    func set(_ data: Data?, for key: String) { lock.withLock { values[key] = data } }
+    func wipe() { lock.withLock { values = [:] } }
+}
+
+final class FakeClock: SNSClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func now() -> Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+final class FakeDevice: DeviceEnvironment, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snap: DeviceSnapshot = {
+        var snap = DeviceSnapshot()
+        snap.model = "iPhone17,1"
+        snap.osName = "iOS"
+        snap.osVersion = "26.2"
+        snap.appVersion = "1.0"
+        snap.appBuild = "7"
+        snap.locale = "en-US"
+        snap.timezone = "America/Los_Angeles"
+        snap.vendorId = "00000000-0000-4000-8000-00000000f00d"
+        snap.pushEnvironment = .sandbox
+        return snap
+    }()
+    private var perm = PermissionSnapshot(status: .notDetermined)
+    private(set) var registrations = 0
+    private(set) var badge: Int?
+
+    var snapshot: DeviceSnapshot {
+        get { lock.withLock { snap } }
+        set { lock.withLock { snap = newValue } }
+    }
+
+    var permissionState: PermissionSnapshot {
+        get { lock.withLock { perm } }
+        set { lock.withLock { perm = newValue } }
+    }
+
+    func device() async -> DeviceSnapshot { snapshot }
+    func permission() async -> PermissionSnapshot { permissionState }
+
+    func requestPermission(provisional: Bool) async throws -> PermissionSnapshot {
+        permissionState = PermissionSnapshot(status: provisional ? .provisional : .authorized, settings: ["alert": .enabled])
+        return permissionState
+    }
+
+    func registerForRemoteNotifications() async { lock.withLock { registrations += 1 } }
+    func setBadge(_ count: Int) async { lock.withLock { badge = count } }
+}
+
+/// SNS as the device API behaves: creates installs, checks tokens, records
+/// calls.
+final class FakeSNS: SDKTransport, @unchecked Sendable {
+    struct Call {
+        var method: String
+        var creds: SDKCredentials
+        var message: Any
+    }
+
+    private let lock = NSLock()
+    private var installs: [String: String] = [:] // install id -> token
+    private var tokenSeq = 0
+    private(set) var calls: [Call] = []
+    /// Fails the next calls with this error.
+    var failures: [SDKError] = []
+
+    func knownInstall(_ id: String) { lock.withLock { installs[id] = "sni_test_other" } }
+    func seed(_ id: String, token: String) { lock.withLock { installs[id] = token } }
+
+    func calls(_ method: String) -> [Call] { lock.withLock { calls.filter { $0.method == method } } }
+
+    private func record(_ method: String, _ creds: SDKCredentials, _ message: Any) throws {
+        try lock.withLock {
+            calls.append(Call(method: method, creds: creds, message: message))
+            if !failures.isEmpty {
+                throw failures.removeFirst()
+            }
+        }
+    }
+
+    /// The device API's credential rule: the token must be the install's.
+    private func check(_ installId: String, _ creds: SDKCredentials) throws {
+        try lock.withLock {
+            guard let token = creds.installToken, installs[installId] == token else {
+                throw SDKError.unauthenticated
+            }
+        }
+    }
+
+    func reportState(_ req: Sns_V1_ReportStateRequest, _ creds: SDKCredentials) async throws
+        -> Sns_V1_ReportStateResponse {
+        try record("ReportState", creds, req)
+        var res = Sns_V1_ReportStateResponse()
+        let existing = lock.withLock { installs[req.installID] }
+        if creds.installToken == nil {
+            guard existing == nil else { throw SDKError.unauthenticated }
+            let token: String = lock.withLock {
+                tokenSeq += 1
+                let token = "sni_test_\(tokenSeq)"
+                installs[req.installID] = token
+                return token
+            }
+            res.installToken = token
+        } else {
+            try check(req.installID, creds)
+        }
+        res.deviceID = "dev-1"
+        return res
+    }
+
+    func upsertSubscription(_ req: Sns_V1_UpsertSubscriptionRequest, _ creds: SDKCredentials) async throws
+        -> Sns_V1_UpsertSubscriptionResponse {
+        try record("UpsertSubscription", creds, req)
+        try check(req.installID, creds)
+        return Sns_V1_UpsertSubscriptionResponse()
+    }
+
+    func identify(_ req: Sns_V1_IdentifyRequest, _ creds: SDKCredentials) async throws {
+        try record("Identify", creds, req)
+        try check(req.installID, creds)
+    }
+
+    func logout(_ req: Sns_V1_LogoutRequest, _ creds: SDKCredentials) async throws {
+        try record("Logout", creds, req)
+        try check(req.installID, creds)
+    }
+
+    func trackEvents(_ req: Sns_V1_TrackEventsRequest, _ creds: SDKCredentials) async throws
+        -> Sns_V1_TrackEventsResponse {
+        try record("TrackEvents", creds, req)
+        try check(req.installID, creds)
+        return Sns_V1_TrackEventsResponse()
+    }
+
+    func resetBadge(_ req: Sns_V1_ResetBadgeRequest, _ creds: SDKCredentials) async throws {
+        try record("ResetBadge", creds, req)
+        try check(req.installID, creds)
+    }
+}
+
+/// A core wired to fakes, and a log that keeps every line.
+struct Harness {
+    let sns = FakeSNS()
+    let secure: MemorySecureStore
+    let store: MemoryStore
+    let clock = FakeClock()
+    let device = FakeDevice()
+    let lines = LogLines()
+    let core: SNSCore
+
+    init(secure: MemorySecureStore = MemorySecureStore(), store: MemoryStore = MemoryStore()) {
+        self.secure = secure
+        self.store = store
+        let lines = self.lines
+        core = SNSCore(.init(appId: "sns_test_app", transport: sns, secure: secure, store: store, clock: clock,
+                             environment: device, log: SNSLog { _, line in lines.append(line) },
+                             sdkVersion: "0.1.0-test"))
+    }
+}
+
+final class LogLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func append(_ line: String) { lock.withLock { lines.append(line) } }
+    var all: [String] { lock.withLock { lines } }
+}

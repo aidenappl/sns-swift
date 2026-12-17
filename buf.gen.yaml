@@ -1,0 +1,31 @@
+# Generates the sns.v1 client committed under Sources/SNSProto from sns-proto
+# at a pinned commit. Run `buf generate` from the repo root after changing the
+# ref (and bump the plugin versions together with Package.swift's
+# swift-protobuf and connect-swift).
+#
+# Only the files SdkService needs are generated: the device API and the
+# messages it imports.
+version: v2
+clean: true
+inputs:
+  - git_repo: https://github.com/aidenappl/sns-proto.git
+    ref: 7947dbf8b77b56ec0d17f922749625cc85eec5e2
+    subdir: proto
+    paths:
+      - sns/v1/sdk.proto
+      - sns/v1/common.proto
+      - sns/v1/devices.proto
+      - sns/v1/events.proto
+plugins:
+  - remote: buf.build/apple/swift:v1.43.0
+    out: Sources/SNSProto
+    opt:
+      - Visibility=Public
+      - FileNaming=PathToUnderscores
+  - remote: buf.build/connectrpc/swift:v1.2.3
+    out: Sources/SNSProto
+    opt:
+      - Visibility=Public
+      - FileNaming=PathToUnderscores
+      - GenerateAsyncMethods=true
+      - GenerateCallbackMethods=false
