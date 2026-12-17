@@ -22,10 +22,10 @@ or in `Package.swift`:
 ```
 
 In the app target's Signing & Capabilities, add **Push Notifications**. If
-you will add a notification service extension (rich media, badges,
-delivery receipts), also add an **App Group** and **Keychain Sharing** to
-both the app and the extension now, so the install's state is shared from
-the first launch.
+you will add the notification service extension (rich media, buttons,
+badges, delivery receipts), also add one **App Group** to both the app and
+the extension now, so the badge counter and the event queue are shared
+from the first launch. See [Notification service extension](#notification-service-extension).
 
 ## Set up
 
@@ -170,6 +170,88 @@ dedupes events by id. Events SNS refuses are dropped, as are events older
 than 7 days (SNS wouldn't take them) and the oldest beyond 1,000 queued.
 `SNS.flush()` sends now.
 
+## Notification service extension
+
+`SNSNotificationService` does the work a notification needs before it
+shows. For each SNS notification (one with an `sns` block; others pass
+through untouched):
+
+| Step | What it does |
+| --- | --- |
+| Receipt | Queues `received` in the App Group; the app sends it with its other events. The extension makes no SNS call. |
+| Badge | Adds `sns.badge_inc` to the App Group's badge counter and shows the sum (never below 0). A badge SNS set outright (`aps.badge`) shows as sent and becomes the counter. `SNS.resetBadge()` sets it back to 0. |
+| Buttons | Registers the message's buttons (up to 3) as a category. Every SNS category, including the plain one given to messages without buttons, reports dismissals (`.customDismissAction`). |
+| Media | Attaches `sns.media` within Apple's limits (image or GIF 10 MB, audio 5 MB, video 50 MB) and the time left; a download over the limit is stopped, not finished. Anything that fails leaves the text. |
+| Sender | Makes a communication notification (the sender's name and avatar) from `sns.sender`, or from `sender(for:payload:)`. |
+
+It works within 25 seconds (`timeBudget`); if the system's time runs out
+first, the most complete content so far is shown. The interruption level,
+relevance score, thread id and summary argument SNS sent are kept.
+
+### Add it
+
+1. File → New → Target → **Notification Service Extension**. In the new
+   target's General tab, add the `SNS` library under Frameworks and
+   Libraries.
+2. Give the app and the extension the same **App Group**
+   (`group.com.example.app`) and pass it to `SNS.configure`:
+   `SNSOptions(appGroup: "group.com.example.app")`. Without it there are no
+   receipts and no badge increments: the app can't read the extension's
+   container.
+3. Replace the generated `NotificationService.swift`:
+
+```swift
+import SNS
+
+final class NotificationService: SNSNotificationService {
+    override var appGroup: String? { "group.com.example.app" }
+}
+```
+
+The extension runs only for notifications with `mutable-content`. SNS
+sets it on messages with media, buttons or a badge increment.
+
+### Your own categories
+
+`setNotificationCategories` replaces every category, including the ones the
+extension registered for buttons. Register yours with
+`await SNS.setAppCategories(categories)` instead, which keeps SNS's. A
+message that names one of your categories (`category`) and has no buttons
+keeps it. SNS keeps its 32 most recently used categories.
+
+### Communication notifications
+
+A message with a sender shows as a message from a person, with their name
+and avatar. Turn it on in the **app** target:
+
+- Signing & Capabilities → **Communication Notifications**.
+- Info.plist: `NSUserActivityTypes` = [`INSendMessageIntent`].
+
+SNS sends the sender as `sns.sender`:
+
+```json
+{"sns": {"sender": {"id": "u_42", "display_name": "Ada", "avatar_url": "https://example.com/ada.png"}}}
+```
+
+Until your messages carry it, build one from your own data:
+
+```swift
+final class NotificationService: SNSNotificationService {
+    override var appGroup: String? { "group.com.example.app" }
+
+    override func sender(for request: UNNotificationRequest, payload: SNSPayload) -> SNSPayload.Sender? {
+        guard let sns = request.content.userInfo["sns"] as? [String: Any],
+              let data = sns["data"] as? [String: Any],
+              let id = data["from_id"] as? String, let name = data["from_name"] as? String else {
+            return nil
+        }
+        return SNSPayload.Sender(id: id, displayName: name)
+    }
+}
+```
+
+Avatars are https only, at most 1 MB, fetched within the time budget.
+
 ## The install id
 
 SNS knows each app-on-a-device by an install id, a UUID the SDK makes on
@@ -188,11 +270,20 @@ The SDK never logs an install id, a token, the IDFV or a user id; its log
 lines (unified log, subsystem `cloud.appleby.sns`, or
 `SNSOptions.logHandler`) carry only what happened and SNS's explanation.
 
-The package ships a privacy manifest (`PrivacyInfo.xcprivacy`): no
-tracking; it collects a user id (after `identify`), device ids (the install
-id, the APNs token, and the IDFV, which SNS stores only as a salted hash)
-and product interaction (sessions), for app functionality and analytics.
-Reflect those in your App Store privacy answers.
+The package ships a privacy manifest (`PrivacyInfo.xcprivacy`). In App
+Store Connect → App Privacy, answer for the SDK:
+
+| Data type | Collected | Linked to the user | Used for tracking | Purposes |
+| --- | --- | --- | --- | --- |
+| Identifiers → **User ID** (only if you call `identify`) | Yes | Yes | No | App Functionality, Analytics |
+| Identifiers → **Device ID** (the install id, the APNs token, the IDFV, which SNS stores only as a salted hash) | Yes | Yes | No | App Functionality, Analytics |
+| Usage Data → **Product Interaction** (sessions; notifications received, shown, opened, acted on, dismissed; outcomes) | Yes | Yes | No | App Functionality, Analytics |
+
+The SDK collects nothing else: no contact info, location, contacts or
+message contents. A text reply's text stays on the device. The sender
+names and media a notification shows come from your own messages. The
+manifest also declares the SDK's `UserDefaults` use (reasons `CA92.1`, its
+own state, and `1C8F.1`, the App Group shared with the extension).
 
 ## Develop
 

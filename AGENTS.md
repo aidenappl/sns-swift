@@ -24,8 +24,12 @@ the protos are `aidenappl/sns-proto`.
 | `Sources/SNS/Notifications.swift` | `SNSPayload` (the `sns` block), `SNSNotificationEvent`, the listener registry. |
 | `Sources/SNS/NotificationDelegate.swift` | `SNSNotificationDelegate` and `SNS.handle(_:)`: UserNotifications glue, no swizzling. |
 | `Sources/SNS/Identifiers.swift` | UUIDv7 (monotonic within a millisecond), reading an identity token's `sub`. |
+| `Sources/SNS/Extension/NotificationService.swift` | iOS only: `SNSNotificationService` (the extension's base class) and communication notifications (`INSendMessageIntent`). |
+| `Sources/SNS/Extension/NotificationProcessor.swift` | The extension's steps on a `UNMutableNotificationContent` (receipt, badge, category, media) and `carryOver`; `ExtensionContext`. Tested on macOS. |
+| `Sources/SNS/Extension/Media.swift` | `MediaFormat` (types and Apple's size limits), `URLSessionMediaFetcher` (stops past the limit), `TimeBudget`. |
+| `Sources/SNS/Extension/Categories.swift` | `SNSCategories` (hashed ids, `.customDismissAction`, LRU cap), `CategoryRegistry`, `SNS.setAppCategories`, `BadgeMath`. |
 | `Sources/SNS/PrivacyInfo.xcprivacy` | The privacy manifest. Update it when the SDK collects something new. |
-| `Tests/SNSTests/` | XCTest on macOS against fakes (`Fakes.swift`): `FakeSNS` enforces the device API's credential and TrackEvents rules; `ManualScheduler` runs timers by hand. |
+| `Tests/SNSTests/` | XCTest on macOS against fakes (`Fakes.swift`): `FakeSNS` enforces the device API's credential and TrackEvents rules; `ManualScheduler` runs timers by hand. `ExtensionTests` fakes the fetcher and the category registry. |
 
 ## Rules
 
@@ -89,6 +93,27 @@ the protos are `aidenappl/sns-proto`.
   keep that order. Events older than 7 days, unreadable files and the
   oldest beyond 1,000 are deleted when the queue is read.
 
+- **The extension (`Sources/SNS/Extension/`).** It never calls SNS: the
+  received receipt goes into the App Group's `EventQueue` for the app to
+  send, so the extension needs no install token. Its steps run cheapest
+  first and each failure leaves the content as it was: text always shows.
+  Media is fetched only over https, typed by MIME type then extension
+  (`MediaFormat.resolve`), and downloads are cancelled past Apple's limit
+  (image/GIF 10 MB, audio 5 MB, video 50 MB). Work stops at the
+  `TimeBudget` deadline (25 s of Apple's ~30, less a 1 s margin);
+  `serviceExtensionTimeWillExpire` delivers the last `progress` content.
+  Never log a media or avatar URL (it may be signed).
+- **Categories.** SNS category ids are `sns` (no buttons) or `sns.a.<FNV-1a
+  of the buttons>`. The hash must stay stable across releases, which
+  `testCategoryIdentifiers` pins. Every SNS category has
+  `.customDismissAction`. The app's categories are never touched;
+  `SNS.setAppCategories` is the app's way to set its own without dropping
+  SNS's.
+- **The badge counter** is `SNSCore.Key.badge` in the App Group's defaults,
+  JSON-encoded, shared by `SNS.resetBadge` (0) and the extension
+  (`BadgeMath`). Two extensions incrementing at the same instant may lose
+  one increment; the next `aps.badge` or reset corrects it.
+
 ## Regenerating the client
 
 `buf.gen.yaml` pins the sns-proto commit and the remote plugins
@@ -117,8 +142,14 @@ compiles the UIKit code.
 - **Before `SNS.configure`, nothing is recorded.** A notification response
   that arrives first is passed to listeners but not queued; the README
   has apps configure before installing the delegate.
-- The notification service extension (media, categories, received
-  receipts through `EventQueue`, the badge counter) is later APL-629 work.
+- **sns-api doesn't render `sns.sender` yet**, nor set `mutable-content`
+  on every SNS alert (only with media, buttons or `badge_inc`), so plain
+  notifications send no received receipt. Follow-up filed by the run-69
+  orchestrator; the SDK already reads `sns.sender {id, display_name,
+  avatar_url}` and apps can supply one with `sender(for:payload:)`.
+- **The reset rule matches sns-api's refusal text** (`SNSCore.refused`).
+  An sns-api task for machine-readable refusal reasons is filed; switch to
+  them when it lands.
 
 ## Releases
 

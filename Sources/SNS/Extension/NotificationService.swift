@@ -39,8 +39,8 @@ open class SNSNotificationService: UNNotificationServiceExtension {
     /// `sns.sender`. Override it to build one from your own data (the
     /// payload's `sns.data`, in `request.content.userInfo`). Nil keeps a
     /// regular notification. Needs the Communication Notifications
-    /// capability and `INSendMessageIntent` in the extension's
-    /// `NSUserActivityTypes`.
+    /// capability on the app target and `INSendMessageIntent` in the app's
+    /// `NSUserActivityTypes` (README, "Communication notifications").
     open func sender(for request: UNNotificationRequest, payload: SNSPayload) -> SNSPayload.Sender? {
         payload.sender
     }
