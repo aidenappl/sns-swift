@@ -130,21 +130,33 @@ enum Lifecycle {
             Task { await core.foreground() }
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-            let app = UIApplication.shared
-            var taskId = UIBackgroundTaskIdentifier.invalid
-            taskId = app.beginBackgroundTask(withName: "SNS state") {
-                app.endBackgroundTask(taskId)
-                taskId = .invalid
-            }
-            Task {
-                await core.background()
-                await MainActor.run {
-                    if taskId != .invalid {
-                        app.endBackgroundTask(taskId)
-                    }
+            MainActor.assumeIsolated {
+                let task = BackgroundTask()
+                Task {
+                    await core.background()
+                    task.end()
                 }
             }
         }
+    }
+}
+
+/// A UIKit background task, ended once: by the work or by expiry.
+@MainActor
+@available(iOSApplicationExtension, unavailable)
+final class BackgroundTask {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "SNS state") { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
 #endif
