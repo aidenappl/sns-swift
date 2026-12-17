@@ -292,6 +292,9 @@ swift test                                                       # the core, on 
 xcodebuild -scheme SNS -destination 'generic/platform=iOS' build # the iOS build
 ```
 
+[`Examples/SNSSample`](Examples/SNSSample) is a minimal app and notification
+service extension using the package; see its README to build or run it.
+
 The device API client in `Sources/SNSProto` is generated from
 [sns-proto](https://github.com/aidenappl/sns-proto) with `buf generate`
 (see `buf.gen.yaml`); never edit it by hand. See [AGENTS.md](AGENTS.md).

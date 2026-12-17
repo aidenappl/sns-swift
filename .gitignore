@@ -7,3 +7,5 @@ DerivedData/
 *.xcodeproj/project.xcworkspace/xcuserdata/
 .netrc
 /Package.resolved
+# The sample resolves the package from the repo; never pin it.
+/Examples/*/*.xcodeproj/project.xcworkspace/
