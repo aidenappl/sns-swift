@@ -91,6 +91,84 @@ try await SNS.resetBadge()
 
 Calls before `SNS.configure` throw `SDKError.misuse`. Network failures
 throw `SDKError.unavailable`; the SDK retries state reports on its own.
+An app id SNS doesn't know is logged once as a configuration error, and
+nothing more is sent until the app ships with the right one.
+
+## Notification interactions
+
+Install SNS's notification delegate in `didFinishLaunching`, right after
+`SNS.configure` (before it returns, so a launch from a notification is
+seen). Nothing is swizzled:
+
+```swift
+SNS.configure(appId: "<your SNS app id>")
+UNUserNotificationCenter.current().delegate = SNS.notificationDelegate
+SNS.notificationDelegate.forwardTo = self // optional: your own delegate
+```
+
+It records, for SNS notifications, each one shown in the foreground,
+opened, acted on (which button), replied to and dismissed, then forwards
+the call to `forwardTo`. Without a `forwardTo` that decides, foreground
+notifications show as `foregroundPresentation` (banner, list, sound,
+badge). Dismissals are only reported for categories with
+`.customDismissAction`.
+
+Keeping your own delegate instead? Call the helpers from it:
+
+```swift
+func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                            withCompletionHandler completionHandler: @escaping () -> Void) {
+    SNS.handle(response)
+    // … your handling
+    completionHandler()
+}
+
+func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+    SNS.handle(willPresent: notification)
+    completionHandler([.banner, .list, .sound])
+}
+```
+
+Listen for them in the app, for deep links and the like:
+
+```swift
+SNS.addNotificationListener { event in
+    switch event.kind {
+    case .opened: openDeepLink(event.userInfo["deep_link"])
+    case .action(let id): handleButton(id)
+    case .textReply(let id, let text): send(text, from: id)
+    case .dismissed, .presentedForeground: break
+    }
+}
+```
+
+A text reply's text reaches your listener only: SNS records that there was
+a reply, never what it said.
+
+## Outcomes
+
+Record the conversions you care about; SNS attributes them to the
+notifications that led to them:
+
+```swift
+try await SNS.trackOutcome(name: "expense_confirmed", value: 42.5)
+// Directly from one message (its id is the payload's sns.m):
+try await SNS.trackOutcome(name: "opened_receipt", messageId: messageId)
+```
+
+`name` is 1-128 characters and `value` a finite number.
+
+## Delivery of events
+
+Interactions and outcomes are written to disk first (the App Group's
+container when `SNSOptions.appGroup` is set, so the notification service
+extension can add to it) and sent in batches: a moment after each event,
+in the foreground and in the background. A failed batch is retried with
+backoff (5 seconds, doubling to 30 minutes); retries are safe because SNS
+dedupes events by id. Events SNS refuses are dropped, as are events older
+than 7 days (SNS wouldn't take them) and the oldest beyond 1,000 queued.
+`SNS.flush()` sends now.
 
 ## The install id
 
@@ -99,7 +177,10 @@ first launch. It lives in the Keychain, so it survives deleting and
 reinstalling the app: SNS records a reinstall instead of a new device. If
 SNS refuses it (the install was deleted, or the Keychain kept the id but
 lost its token), the SDK starts a new install id and sends everything
-again. `SNS.installId` reads it, for support tooling.
+again, at most once per launch. Before the device's first unlock after a
+restart the Keychain can't be read; the SDK then waits for the next
+foreground rather than start a new install. `SNS.installId` reads it,
+for support tooling.
 
 ## Privacy
 
