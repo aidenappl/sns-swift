@@ -95,24 +95,30 @@ actor SNSCore {
         SDKCredentials(appId: deps.appId, installToken: try readSecure(Key.installToken))
     }
 
-    /// SNS refused a call's credentials with `message`. Decides whether the
+    /// SNS refused a call's credentials with `message` and, from sns-api
+    /// versions that send one, `reason` (APL-759). Decides whether the
     /// install starts over (true: the caller may retry once):
     ///
-    /// - an unknown app id (no token sent): a configuration error. Logged
-    ///   once, and nothing more is sent in this process;
+    /// - an unknown app id: a configuration error. Logged once, and nothing
+    ///   more is sent in this process;
     /// - an install id SNS already knows (no token sent), or a refused
-    ///   install token: a new install id, at most once per process;
+    ///   install credential (the token unknown, not an `sni_` one, or not
+    ///   this install's or app's): a new install id, at most once per
+    ///   process;
     /// - a refused identity token, or anything else: not the install's
     ///   fault, so no reset.
-    func refused(_ message: String, hadToken: Bool) -> Bool {
-        if !hadToken && message.contains("unknown app id") {
+    ///
+    /// The code decides when there is one, and a code this SDK doesn't know
+    /// never resets. Without one (an older sns-api) the message text does.
+    func refused(_ message: String, reason: RefusalReason? = nil, hadToken: Bool) -> Bool {
+        let (unknownApp, installRefused) = Self.classify(message, reason: reason, hadToken: hadToken)
+        if unknownApp {
             if !appUnknown {
                 deps.log.error("SNS doesn't know this app id: check SNS.configure(appId:). Nothing is sent until it is fixed")
             }
             appUnknown = true
             return false
         }
-        let installRefused = hadToken ? !message.hasPrefix("identity token refused") : message.contains("already exists")
         guard installRefused else {
             return false
         }
@@ -244,17 +250,17 @@ actor SNSCore {
         let res: Sns_V1_ReportStateResponse
         do {
             res = try await send(creds)
-        } catch SDKError.unauthenticated(let message) {
-            guard refused(message, hadToken: creds.installToken != nil) else {
+        } catch SDKError.unauthenticated(let message, let reason) {
+            guard refused(message, reason: reason, hadToken: creds.installToken != nil) else {
                 if appUnknown { throw SDKError.unknownApp }
                 deps.log.error("state report refused: \(message)")
-                throw SDKError.unauthenticated(message)
+                throw SDKError.unauthenticated(message, reason: reason)
             }
             do {
                 res = try await send(try credentials())
             } catch {
-                if case SDKError.unauthenticated(let again) = error {
-                    _ = refused(again, hadToken: false)
+                if case SDKError.unauthenticated(let again, let reason) = error {
+                    _ = refused(again, reason: reason, hadToken: false)
                 }
                 deps.log.error("state report failed after a new install: \(Self.describe(error))")
                 throw error
@@ -345,14 +351,14 @@ actor SNSCore {
         }
         do {
             _ = try await deps.transport.upsertSubscription(req, creds)
-        } catch SDKError.unauthenticated(let message) {
+        } catch SDKError.unauthenticated(let message, let reason) {
             deps.log.error("push registration refused: \(message)")
-            if refused(message, hadToken: true) {
+            if refused(message, reason: reason, hadToken: true) {
                 // A new install, then its subscription (reportNow upserts).
                 try await reportNow(force: true)
                 return
             }
-            throw SDKError.unauthenticated(message)
+            throw SDKError.unauthenticated(message, reason: reason)
         } catch {
             deps.log.error("push registration failed: \(Self.describe(error))")
             throw error
@@ -401,11 +407,11 @@ actor SNSCore {
         let creds = try credentials()
         do {
             try await call(self, installId, creds)
-        } catch SDKError.unauthenticated(let message) {
-            if refused(message, hadToken: true) {
+        } catch SDKError.unauthenticated(let message, let reason) {
+            if refused(message, reason: reason, hadToken: true) {
                 try? await reportNow(force: true)
             }
-            throw SDKError.unauthenticated(message)
+            throw SDKError.unauthenticated(message, reason: reason)
         }
     }
 
@@ -453,13 +459,39 @@ actor SNSCore {
     /// a credential or an id.
     static func describe(_ error: Error) -> String {
         switch error {
-        case SDKError.unauthenticated(let msg): return "unauthenticated: \(msg)"
+        case SDKError.unauthenticated(let msg, let reason?): return "unauthenticated (\(reason)): \(msg)"
+        case SDKError.unauthenticated(let msg, nil): return "unauthenticated: \(msg)"
         case SDKError.keychainUnavailable: return "Keychain unavailable"
         case SDKError.unknownApp: return "unknown app id"
         case SDKError.rejected(let msg): return "rejected: \(msg)"
         case SDKError.unavailable(let msg): return "unavailable: \(msg)"
         case SDKError.misuse(let msg): return "misuse: \(msg)"
         default: return "\(type(of: error))"
+        }
+    }
+}
+
+extension SNSCore {
+    /// What a refusal means for the install (`refused`): by its code when
+    /// SNS sent one, else by sns-swift#3's message rules. A code this SDK
+    /// doesn't know is neither.
+    static func classify(_ message: String, reason: RefusalReason?,
+                         hadToken: Bool) -> (unknownApp: Bool, installRefused: Bool) {
+        guard let reason else {
+            let unknownApp = !hadToken && message.contains("unknown app id")
+            let installRefused = !unknownApp &&
+                (hadToken ? !message.hasPrefix("identity token refused") : message.contains("already exists"))
+            return (unknownApp, installRefused)
+        }
+        switch reason {
+        case .appUnknown:
+            return (true, false)
+        case .installExists:
+            return (false, !hadToken)
+        case .installTokenInvalid, .installMismatch, .appMismatch, .credentialsRequired:
+            return (false, hadToken)
+        default:
+            return (false, false)
         }
     }
 }

@@ -113,6 +113,13 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
     var everyIdKnown = false
     /// Identify refuses the identity token.
     var refuseIdentity = false
+    /// Refusals carry their reason code, as sns-api does since APL-759.
+    /// false: message text only, like the sns-api builds before it.
+    var sendReasons = true
+
+    private func refusal(_ message: String, _ reason: RefusalReason) -> SDKError {
+        .unauthenticated(message, reason: sendReasons ? reason : nil)
+    }
 
     static let msgUnknownApp = "unknown app id in X-SNS-App"
     static let msgKnown = "this install_id already exists and can't be claimed without its install token: start a new install id"
@@ -136,7 +143,7 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
     private func check(_ installId: String, _ creds: SDKCredentials) throws {
         try lock.withLock {
             guard let token = creds.installToken, installs[installId] == token else {
-                throw SDKError.unauthenticated(Self.msgBadToken)
+                throw refusal(Self.msgBadToken, .installTokenInvalid)
             }
         }
     }
@@ -147,8 +154,8 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
         var res = Sns_V1_ReportStateResponse()
         let existing = lock.withLock { installs[req.installID] }
         if creds.installToken == nil {
-            guard apps.contains(creds.appId) else { throw SDKError.unauthenticated(Self.msgUnknownApp) }
-            guard existing == nil, !everyIdKnown else { throw SDKError.unauthenticated(Self.msgKnown) }
+            guard apps.contains(creds.appId) else { throw refusal(Self.msgUnknownApp, .appUnknown) }
+            guard existing == nil, !everyIdKnown else { throw refusal(Self.msgKnown, .installExists) }
             let token: String = lock.withLock {
                 tokenSeq += 1
                 let token = "sni_test_\(tokenSeq)"
@@ -174,7 +181,7 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
         try record("Identify", creds, req)
         try check(req.installID, creds)
         if refuseIdentity {
-            throw SDKError.unauthenticated("identity token refused: expired")
+            throw refusal("identity token refused: expired", .identityTokenRefused)
         }
     }
 

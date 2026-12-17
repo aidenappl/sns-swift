@@ -185,6 +185,45 @@ private final class LimitedDownload: NSObject, URLSessionDownloadDelegate, @unch
     }
 }
 
+/// Removes the `sns-media-*` files earlier extension runs left in the
+/// temporary directory (APL-761). `attach` can't delete its file once the
+/// attachment is set: iOS moves it into the attachment store only after the
+/// content handler is called, and macOS copies it, so the original stays.
+/// Run at the start of each extension run; a file younger than `maxAge`
+/// may still be on its way into a notification (this run's, or a
+/// concurrent run's in the same process) and is never touched.
+struct MediaSweep: Sendable {
+    static let prefix = "sns-media-"
+    static let maxAge: TimeInterval = 10 * 60
+
+    var directory: URL
+    var clock: SNSClock
+
+    /// Deletes the stale files and returns how many went. Errors are
+    /// ignored: a file that can't be read or removed waits for a later run.
+    @discardableResult
+    func run() -> Int {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys,
+                                                      options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        let cutoff = clock.now().addingTimeInterval(-Self.maxAge)
+        var removed = 0
+        for file in files where file.lastPathComponent.hasPrefix(Self.prefix) {
+            guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                  let modified = values.contentModificationDate, modified < cutoff else {
+                continue
+            }
+            if (try? fm.removeItem(at: file)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+}
+
 /// The extension's time budget. Apple gives a service extension about 30
 /// seconds; work stops at `deadline` so the content is always delivered
 /// in time.

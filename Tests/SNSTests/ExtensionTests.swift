@@ -213,15 +213,22 @@ final class ExtensionTests: XCTestCase {
         let clock = FakeClock()
         let lines = LogLines()
         let queue: EventQueue
+        /// The run's temporary directory: downloads, attachments, the sweep.
+        let media: URL
         let processor: NotificationProcessor
 
         init(appGroup: Bool = true) {
             queue = EventQueue(directory: FileManager.default.temporaryDirectory
                 .appendingPathComponent("sns-swift-tests-" + UUID().uuidString, isDirectory: true))
+            media = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sns-swift-tests-media-" + UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+            fetcher.directory = media
             let lines = self.lines
             processor = NotificationProcessor(context: ExtensionContext(
                 fetcher: fetcher, categories: categories, store: appGroup ? store : nil, queue: appGroup ? queue : nil,
-                clock: clock, log: SNSLog { _, line in lines.append(line) }, textInputButtonTitle: "Send"))
+                clock: clock, log: SNSLog { _, line in lines.append(line) }, textInputButtonTitle: "Send",
+                mediaDirectory: media))
         }
 
         var budget: TimeBudget { TimeBudget(deadline: clock.now().addingTimeInterval(25)) }
@@ -245,7 +252,10 @@ final class ExtensionTests: XCTestCase {
 
     func env(appGroup: Bool = true) -> Env {
         let env = Env(appGroup: appGroup)
-        addTeardownBlock { [directory = env.queue.directory] in try? FileManager.default.removeItem(at: directory) }
+        addTeardownBlock { [directory = env.queue.directory, media = env.media] in
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: media)
+        }
         return env
     }
 
@@ -325,6 +335,70 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(out.attachments.first?.type, "public.png")
     }
 
+    // MARK: - Stale media (APL-761)
+
+    /// A file in `directory`, last modified `age` seconds before `now`.
+    @discardableResult
+    static func file(_ name: String, in directory: URL, age: TimeInterval, now: Date) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try Data("x".utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+        return url
+    }
+
+    func testMediaSweepRemovesOnlyStaleMediaFiles() throws {
+        let env = env()
+        let now = env.clock.now()
+        let stale = try Self.file("sns-media-old.png", in: env.media, age: 11 * 60, now: now)
+        let staleRaw = try Self.file("sns-media-1234", in: env.media, age: 3600, now: now) // a download never renamed
+        let fresh = try Self.file("sns-media-new.png", in: env.media, age: 5 * 60, now: now)
+        let edge = try Self.file("sns-media-edge.jpg", in: env.media, age: MediaSweep.maxAge, now: now)
+        let other = try Self.file("someone-else.png", in: env.media, age: 86_400, now: now)
+        let folder = env.media.appendingPathComponent("sns-media-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-86_400)],
+                                              ofItemAtPath: folder.path)
+
+        let removed = MediaSweep(directory: env.media, clock: env.clock).run()
+        XCTAssertEqual(removed, 2)
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertFalse(exists(stale))
+        XCTAssertFalse(exists(staleRaw))
+        XCTAssertTrue(exists(fresh), "younger than 10 minutes: maybe still on its way into a notification")
+        XCTAssertTrue(exists(edge), "exactly 10 minutes old is kept")
+        XCTAssertTrue(exists(other), "only SNS's files")
+        XCTAssertTrue(exists(folder), "only files")
+
+        env.clock.advance(6 * 60)
+        XCTAssertEqual(MediaSweep(directory: env.media, clock: env.clock).run(), 2, "the rest once they age")
+        XCTAssertFalse(exists(fresh))
+        XCTAssertTrue(exists(other))
+    }
+
+    func testMediaSweepWithoutTheDirectoryIsANoOp() {
+        let env = env()
+        let missing = env.media.appendingPathComponent("missing", isDirectory: true)
+        XCTAssertEqual(MediaSweep(directory: missing, clock: env.clock).run(), 0)
+    }
+
+    func testEachRunSweepsBeforeAttachingItsOwnMedia() async throws {
+        let env = env()
+        let now = env.clock.now()
+        let stale = try Self.file("sns-media-old.gif", in: env.media, age: 30 * 60, now: now)
+        let fresh = try Self.file("sns-media-recent.gif", in: env.media, age: 60, now: now)
+        env.fetcher.result = .success((Self.png, "image/png"))
+
+        let (out, _) = await env.run(env.content(Self.sns(["media": ["type": "image",
+                                                                     "url": "https://cdn.example.com/a"]])))
+        XCTAssertEqual(out.attachments.count, 1, "media still attaches")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
+        let mine = try FileManager.default.contentsOfDirectory(atPath: env.media.path)
+            .filter { $0.hasPrefix("sns-media-") && $0.hasSuffix(".png") }
+        XCTAssertEqual(mine.count, 1, "this run's file is left for the system to take")
+        XCTAssertTrue(env.lines.all.contains("removed 1 stale media files"))
+    }
+
     func testMediaFailuresFallBackToText() async throws {
         let env = env()
         let video = Self.sns(["media": ["type": "video", "url": "https://cdn.example.com/v.mp4"]])
@@ -379,6 +453,8 @@ final class FakeFetcher: MediaFetcher, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [Call] = []
     var result: Result<(Data, String?), Error> = .failure(FetchError.failed("unset"))
+    /// Where downloads land, like URLSessionMediaFetcher's temporary directory.
+    var directory = FileManager.default.temporaryDirectory
 
     var calls: [Call] { lock.withLock { recorded } }
 
@@ -388,7 +464,7 @@ final class FakeFetcher: MediaFetcher, @unchecked Sendable {
             return self.result
         }
         let (data, mime) = try result.get()
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("sns-swift-tests-" + UUID().uuidString)
+        let file = lock.withLock { directory }.appendingPathComponent("sns-media-" + UUID().uuidString)
         try data.write(to: file)
         return FetchedFile(file: file, mimeType: mime)
     }

@@ -18,7 +18,7 @@ the protos are `aidenappl/sns-proto`.
 | `Sources/SNS/SNS.swift` | The public API (`SNS.configure`, `identify`, …) and `SNSOptions`. |
 | `Sources/SNS/Core.swift` | `SNSCore`, the platform-neutral actor: install, reports, sessions, push, identity, badge. |
 | `Sources/SNS/Platform.swift` | The seams: `SecureStore`, `KeyValueStore`, `SNSClock`, `DeviceEnvironment`. |
-| `Sources/SNS/Transport.swift` | `SDKTransport` and `ConnectTransport` (Connect, binary protobuf, URLSession); `SDKError`. |
+| `Sources/SNS/Transport.swift` | `SDKTransport` and `ConnectTransport` (Connect, binary protobuf, URLSession); `SDKError`; `RefusalReason`. |
 | `Sources/SNS/Keychain.swift` | `KeychainStore`. |
 | `Sources/SNS/AppleDevice.swift` | iOS only: UIDevice, `UNUserNotificationCenter`, the lifecycle observers. |
 | `Sources/SNS/CoreEvents.swift` | `SNSCore` events: recording interactions and outcomes, flushing in batches, backoff; `FlushScheduler`. |
@@ -60,14 +60,27 @@ the protos are `aidenappl/sns-proto`.
   token, and only to create an install. Every other call carries
   `Authorization: Bearer sni_…` and the matching `install_id`. Only the app
   creates installs; extensions only read the token.
-- **Refusals (`SNSCore.refused`).** An `unauthenticated` answer starts a new
-  install id only when the request carried an install token (except
-  `identity token refused: …`, which is the app's JWT, not the install), or
-  when SNS says the install id `already exists`; and at most once per
-  process. `unknown app id in X-SNS-App` is a configuration error: logged
-  once, nothing more sent in that process, and the install id kept. The
-  matching relies on sns-api's messages (`middleware/sdk.middleware.go`,
-  `services/sdk.service.go`); keep `FakeSNS` in step with them.
+- **Refusals (`SNSCore.refused`, `SNSCore.classify`).** sns-api puts a
+  `google.rpc.ErrorInfo{reason, domain: "sns.appleby.cloud"}` on every
+  device-API refusal (APL-759); `ConnectTransport.reason` reads it into
+  `SDKError.unauthenticated(_, reason:)`. With a code, the code decides:
+  - `INSTALL_EXISTS` (no token sent), or `INSTALL_TOKEN_INVALID`,
+    `INSTALL_MISMATCH`, `APP_MISMATCH` or `CREDENTIALS_REQUIRED` with a
+    token: a new install id, at most once per process;
+  - `APP_UNKNOWN`: a configuration error, logged once, nothing more sent
+    in that process, and the install id kept;
+  - anything else, `IDENTITY_TOKEN_REFUSED` (the app's JWT, not the
+    install) and codes this SDK doesn't know included: no reset.
+
+  Without a code (an sns-api from before APL-759) the message decides, as
+  in sns-swift#3: with a token, anything but `identity token refused: …`
+  resets; without one, `already exists` resets and `unknown app id in
+  X-SNS-App` is the configuration error. Keep that fallback until no
+  deployed sns-api lacks the codes. `RefusalReason`'s constants are
+  sns-proto's `SdkErrorReason` names without the prefix
+  (`testReasonsMatchTheProto`); `FakeSNS` sends codes unless
+  `sendReasons` is false, and `LegacyRefusalTests` reruns the refusal
+  tests that way.
 - **One call at a time.** `SNSCore.serial` runs SNS calls in order so two
   triggers can't both create an install.
 - **Test fixtures** use `sns_test_…`/`sni_test_…` values and JWTs built at run
@@ -107,6 +120,13 @@ the protos are `aidenappl/sns-proto`.
   `TimeBudget` deadline (25 s of Apple's ~30, less a 1 s margin);
   `serviceExtensionTimeWillExpire` delivers the last `progress` content.
   Never log a media or avatar URL (it may be signed).
+- **Stale media (`MediaSweep`, APL-761).** Downloads become
+  `sns-media-<uuid>[.ext]` in `ExtensionContext.mediaDirectory` (the
+  temporary directory). `attach` can't delete its file: iOS moves it into
+  the attachment store only after the content handler runs, and macOS
+  copies it. So each run first deletes `sns-media-*` files there older
+  than 10 minutes, before it downloads anything; younger files may belong
+  to a concurrent run and are never touched.
 - **Categories.** SNS category ids are `sns` (no buttons) or `sns.a.<FNV-1a
   of the buttons>`. The hash must stay stable across releases, which
   `testCategoryIdentifiers` pins. Every SNS category has
@@ -160,7 +180,10 @@ from git at a tag and never pushed to CocoaPods trunk.
 `buf.gen.yaml` pins the sns-proto commit and the remote plugins
 (`buf.build/apple/swift`, `buf.build/connectrpc/swift`). To move to a new
 sns-proto commit, change `ref`, run `buf generate`, and commit the config and
-`Sources/SNSProto/` together. Keep `Package.swift`'s connect-swift and
+`Sources/SNSProto/` together. A second input, googleapis pinned to a BSR
+commit, generates only `google/rpc/error_details.proto`, for the
+`Google_Rpc_ErrorInfo` refusals carry; it lands in `Sources/SNSProto/`, so
+the podspec's glob picks it up. Keep `Package.swift`'s connect-swift and
 swift-protobuf versions at or above the plugins'.
 
 ## Build and test
@@ -194,9 +217,9 @@ compiles the UIKit code.
   notifications send no received receipt. Follow-up filed by the run-69
   orchestrator; the SDK already reads `sns.sender {id, display_name,
   avatar_url}` and apps can supply one with `sender(for:payload:)`.
-- **The reset rule matches sns-api's refusal text** (`SNSCore.refused`).
-  An sns-api task for machine-readable refusal reasons is filed; switch to
-  them when it lands.
+- **The message fallback stays** (`SNSCore.classify`) while sns-api
+  builds without reason codes may still answer. Drop it once every
+  deployed sns-api sends them.
 
 ## Releases
 

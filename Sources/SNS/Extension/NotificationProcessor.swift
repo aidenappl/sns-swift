@@ -16,6 +16,9 @@ struct ExtensionContext: Sendable {
     var clock: SNSClock
     var log: SNSLog
     var textInputButtonTitle: String
+    /// Where downloaded media waits to be attached, and where `MediaSweep`
+    /// clears what earlier runs left (APL-761).
+    var mediaDirectory: URL = FileManager.default.temporaryDirectory
 }
 
 /// The service extension's work on one SNS notification, in order of cost:
@@ -32,6 +35,11 @@ struct NotificationProcessor: Sendable {
                  progress: (UNNotificationContent) -> Void) async -> UNMutableNotificationContent {
         // swiftlint:disable:next force_cast
         let content = original.mutableCopy() as! UNMutableNotificationContent
+        // Before this run downloads anything, so none of its files exist yet.
+        let swept = MediaSweep(directory: context.mediaDirectory, clock: context.clock).run()
+        if swept > 0 {
+            context.log.info("removed \(swept) stale media files")
+        }
         guard let payload = SNSPayload(userInfo: content.userInfo) else {
             return content // not SNS's: left alone
         }

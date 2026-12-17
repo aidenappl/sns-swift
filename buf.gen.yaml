@@ -3,19 +3,24 @@
 # ref (and bump the plugin versions together with Package.swift's
 # swift-protobuf and connect-swift).
 #
-# Only the files SdkService needs are generated: the device API and the
-# messages it imports.
+# Only the files SdkService needs are generated: the device API, the
+# messages it imports, and google.rpc.ErrorInfo for refusal reasons.
 version: v2
 clean: true
 inputs:
   - git_repo: https://github.com/aidenappl/sns-proto.git
-    ref: 7947dbf8b77b56ec0d17f922749625cc85eec5e2
+    ref: 8ff243873ee2e98f1f43ab19b5ae6e9af3a9a09b
     subdir: proto
     paths:
       - sns/v1/sdk.proto
       - sns/v1/common.proto
       - sns/v1/devices.proto
       - sns/v1/events.proto
+  # google.rpc.ErrorInfo: sns-api attaches one to every device-API refusal,
+  # its reason an SdkErrorReason code (APL-759). Only this file is generated.
+  - module: buf.build/googleapis/googleapis:8ac61b9e502343289c8c42b17aa5b245
+    paths:
+      - google/rpc/error_details.proto
 plugins:
   - remote: buf.build/apple/swift:v1.43.0
     out: Sources/SNSProto

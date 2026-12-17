@@ -20,6 +20,126 @@ fileprivate nonisolated struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobu
   typealias Version = _2
 }
 
+/// SdkErrorReason says why the device API (SdkService and REST /sdk/v1)
+/// refused a call, so SDKs decide what to do from a stable code instead of
+/// matching the message text, which stays as it is but is for people.
+///
+/// On the wire it is a string: the value name without the SDK_ERROR_REASON_
+/// prefix (SDK_ERROR_REASON_INSTALL_TOKEN_INVALID is "INSTALL_TOKEN_INVALID").
+/// That one spelling is used on both transports:
+///
+///   - Connect: a google.rpc.ErrorInfo error detail (AIP-193) with
+///     reason "<CODE>" and domain "sns.appleby.cloud". Its metadata may carry
+///     more keys later; ignore the ones you don't know.
+///   - REST: "reason": "<CODE>" in the error body, next to error_message. An
+///     exception to the lowercase REST enum convention, so both transports
+///     share one string.
+///
+/// Codes are only ever added, never renamed, renumbered or reused, and a
+/// refusal keeps its code. A client must treat a code it doesn't know, or no
+/// code at all (an older sns-api), like any other refusal of that status.
+public nonisolated enum Sns_V1_SdkErrorReason: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+
+  /// Not a refusal with a reason. Never sent.
+  case unspecified // = 0
+
+  /// No usable device credential: neither an install token nor X-SNS-App, a
+  /// bearer that isn't an sni_ install token, or (Connect) a caller that isn't
+  /// a device. Fix the SDK's configuration; retrying won't help.
+  case credentialsRequired // = 1
+
+  /// The call needs the install's token, but came with X-SNS-App alone. Only
+  /// the ReportState that creates an install may go without it.
+  case installTokenRequired // = 2
+
+  /// The install token is unknown or no longer valid. The SDK drops its
+  /// install id and token and starts a new install with ReportState.
+  case installTokenInvalid // = 3
+
+  /// ReportState without a token named an install id SNS already knows: it
+  /// can't be claimed without its token. The SDK starts a new install id.
+  case installExists // = 4
+
+  /// The request's install_id isn't the install its token belongs to. An SDK
+  /// bug: the token and install id it stored don't belong together.
+  case installMismatch // = 5
+
+  /// X-SNS-App names no app SNS knows. A configuration error: retrying or
+  /// starting a new install won't help.
+  case appUnknown // = 6
+
+  /// X-SNS-App and the install token belong to different apps.
+  case appMismatch // = 7
+
+  /// A browser's Origin isn't in the app's allowed SDK origins (sdk_origins).
+  case originRefused // = 8
+
+  /// Identify's identity token was refused (missing, malformed, a bad
+  /// signature, an unknown key, the wrong audience or expired). The message
+  /// says which; get a fresh token from the app's backend.
+  case identityTokenRefused // = 9
+
+  /// Too many requests from this client IP or install. Wait (Retry-After when
+  /// given) and retry.
+  case rateLimited // = 10
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .credentialsRequired
+    case 2: self = .installTokenRequired
+    case 3: self = .installTokenInvalid
+    case 4: self = .installExists
+    case 5: self = .installMismatch
+    case 6: self = .appUnknown
+    case 7: self = .appMismatch
+    case 8: self = .originRefused
+    case 9: self = .identityTokenRefused
+    case 10: self = .rateLimited
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .credentialsRequired: return 1
+    case .installTokenRequired: return 2
+    case .installTokenInvalid: return 3
+    case .installExists: return 4
+    case .installMismatch: return 5
+    case .appUnknown: return 6
+    case .appMismatch: return 7
+    case .originRefused: return 8
+    case .identityTokenRefused: return 9
+    case .rateLimited: return 10
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Sns_V1_SdkErrorReason] = [
+    .unspecified,
+    .credentialsRequired,
+    .installTokenRequired,
+    .installTokenInvalid,
+    .installExists,
+    .installMismatch,
+    .appUnknown,
+    .appMismatch,
+    .originRefused,
+    .identityTokenRefused,
+    .rateLimited,
+  ]
+
+}
+
 public nonisolated struct Sns_V1_ReportStateRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -260,6 +380,10 @@ public nonisolated struct Sns_V1_ResetBadgeResponse: Sendable {
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
 
 fileprivate nonisolated let _protobuf_package = "sns.v1"
+
+nonisolated extension Sns_V1_SdkErrorReason: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SDK_ERROR_REASON_UNSPECIFIED\0\u{1}SDK_ERROR_REASON_CREDENTIALS_REQUIRED\0\u{1}SDK_ERROR_REASON_INSTALL_TOKEN_REQUIRED\0\u{1}SDK_ERROR_REASON_INSTALL_TOKEN_INVALID\0\u{1}SDK_ERROR_REASON_INSTALL_EXISTS\0\u{1}SDK_ERROR_REASON_INSTALL_MISMATCH\0\u{1}SDK_ERROR_REASON_APP_UNKNOWN\0\u{1}SDK_ERROR_REASON_APP_MISMATCH\0\u{1}SDK_ERROR_REASON_ORIGIN_REFUSED\0\u{1}SDK_ERROR_REASON_IDENTITY_TOKEN_REFUSED\0\u{1}SDK_ERROR_REASON_RATE_LIMITED\0")
+}
 
 nonisolated extension Sns_V1_ReportStateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReportStateRequest"

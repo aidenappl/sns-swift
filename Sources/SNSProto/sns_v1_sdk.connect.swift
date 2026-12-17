@@ -27,6 +27,11 @@ import SwiftProtobuf
 ///
 /// The push payload carries SNS's namespace, {"sns": {"v": 1, "m": <message
 /// id>, "d": <delivery id>}}, which the SDK copies into interaction events.
+///
+/// Every refusal of the device's credentials, origin or rate (Connect
+/// Unauthenticated, PermissionDenied or ResourceExhausted; REST 401, 403 or
+/// 429) says why in a machine-readable SdkErrorReason. Decide on the reason,
+/// never on the message text: see SdkErrorReason.
 public protocol Sns_V1_SdkServiceClientInterface: Sendable {
 
     /// ReportState creates or updates the install's device: device info,
