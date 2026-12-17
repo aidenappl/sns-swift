@@ -1,5 +1,7 @@
 import Foundation
-import SNSProto
+#if canImport(SNSProto)
+import SNSProto // SwiftPM. CocoaPods compiles the generated code into SNS itself.
+#endif
 
 /// The platform-neutral SDK: the install, state reports, sessions, the push
 /// subscription, identity and the badge. Everything it touches goes through

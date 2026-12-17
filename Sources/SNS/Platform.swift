@@ -1,5 +1,7 @@
 import Foundation
-import SNSProto
+#if canImport(SNSProto)
+import SNSProto // SwiftPM. CocoaPods compiles the generated code into SNS itself.
+#endif
 
 // The seams between the platform-neutral core and the OS. The iOS
 // implementations live in AppleDevice.swift and Keychain.swift; tests use

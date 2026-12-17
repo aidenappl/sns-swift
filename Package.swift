@@ -7,7 +7,7 @@ let package = Package(
     platforms: [
         // iOS is the product. macOS is here so the platform-neutral core
         // builds and tests with `swift test`, without a simulator.
-        .iOS(.v16),
+        .iOS(.v15),
         .macOS(.v13),
     ],
     products: [

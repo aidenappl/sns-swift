@@ -1,5 +1,7 @@
 import Foundation
-import SNSProto
+#if canImport(SNSProto)
+import SNSProto // SwiftPM. CocoaPods compiles the generated code into SNS itself.
+#endif
 
 /// One event waiting for TrackEvents: an interaction with a notification or
 /// an outcome. Never holds a reply's text.
