@@ -1,11 +1,58 @@
 import Foundation
 
-/// The SNS part of a push payload: `{"sns": {"v": 1, "m": <message id>,
-/// "d": <delivery id>}}`. A notification without it (or with another `v`)
-/// isn't SNS's, and nothing is recorded for it.
+/// The SNS part of a push payload, as sns-api's `render.snsBody` writes it:
+///
+/// ```json
+/// {"sns": {"v": 1, "m": "<message id>", "d": "<delivery id>",
+///          "url": "app://…", "media": {"type": "image", "url": "https://…"},
+///          "actions": [{"id": "like", "title": "Like", "type": "default", "url": "…"}],
+///          "badge_inc": 1, "data": {…},
+///          "sender": {"id": "…", "display_name": "…", "avatar_url": "https://…"}}}
+/// ```
+///
+/// A notification without it (or with another `v`, or no UUID `d`) isn't
+/// SNS's: nothing is recorded or changed for it. Malformed optional parts
+/// are left out rather than failing the whole payload.
 public struct SNSPayload: Equatable, Sendable {
+    public struct Media: Equatable, Sendable {
+        /// `image`, `gif`, `audio` or `video`.
+        public var type: String
+        public var url: URL
+    }
+
+    public struct Action: Equatable, Sendable {
+        public var id: String
+        public var title: String
+        /// `default`, `destructive`, `text_input` or `auth_required`.
+        public var type: String
+        public var url: URL?
+    }
+
+    /// Who a conversation-style notification is from (sns-proto's `Sender`).
+    public struct Sender: Equatable, Sendable {
+        public var id: String
+        public var displayName: String
+        public var avatarURL: URL?
+
+        public init(id: String, displayName: String, avatarURL: URL? = nil) {
+            self.id = id
+            self.displayName = displayName
+            self.avatarURL = avatarURL
+        }
+    }
+
     public var messageId: String?
     public var deliveryId: String
+    /// Opens when the notification is tapped.
+    public var url: URL?
+    public var media: Media?
+    /// At most `SNSPayload.maxActions`, in order.
+    public var actions: [Action] = []
+    public var badgeIncrement: Int?
+    public var sender: Sender?
+
+    /// sns-api's `MaxActions`, and what a notification can show.
+    public static let maxActions = 3
 
     public init?(userInfo: [AnyHashable: Any]) {
         guard let sns = userInfo["sns"] as? [String: Any],
@@ -15,6 +62,24 @@ public struct SNSPayload: Equatable, Sendable {
         }
         deliveryId = delivery.uuidString.lowercased()
         messageId = (sns["m"] as? String).flatMap(UUID.init(uuidString:))?.uuidString.lowercased()
+        url = (sns["url"] as? String).flatMap(URL.init(string:))
+        if let media = sns["media"] as? [String: Any], let type = media["type"] as? String,
+           let url = (media["url"] as? String).flatMap(URL.init(string:)) {
+            self.media = Media(type: type, url: url)
+        }
+        for raw in (sns["actions"] as? [[String: Any]] ?? []).prefix(Self.maxActions) {
+            guard let id = raw["id"] as? String, !id.isEmpty, let title = raw["title"] as? String, !title.isEmpty else {
+                continue
+            }
+            actions.append(Action(id: id, title: title, type: raw["type"] as? String ?? "default",
+                                  url: (raw["url"] as? String).flatMap(URL.init(string:))))
+        }
+        badgeIncrement = (sns["badge_inc"] as? NSNumber)?.intValue
+        if let sender = sns["sender"] as? [String: Any], let id = sender["id"] as? String, !id.isEmpty,
+           let name = sender["display_name"] as? String, !name.isEmpty {
+            self.sender = Sender(id: id, displayName: name,
+                                 avatarURL: (sender["avatar_url"] as? String).flatMap(URL.init(string:)))
+        }
     }
 }
 
@@ -48,6 +113,20 @@ public struct SNSNotificationEvent: @unchecked Sendable {
         self.notificationId = notificationId
         self.userInfo = userInfo
         payload = SNSPayload(userInfo: userInfo)
+    }
+
+    /// Where the user meant to go: the tapped button's `url`, else the
+    /// notification's (for an open). Nil for a dismissal or a foreground
+    /// presentation, and when the message set none.
+    public var url: URL? {
+        switch kind {
+        case .opened:
+            return payload?.url
+        case .action(let id), .textReply(let id, _):
+            return payload?.actions.first { $0.id == id }?.url ?? payload?.url
+        case .dismissed, .presentedForeground:
+            return nil
+        }
     }
 
     /// The interaction SNS records, if any: only for SNS notifications.
