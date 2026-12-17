@@ -67,17 +67,28 @@ open class SNSNotificationService: UNNotificationServiceExtension {
             log: log,
             textInputButtonTitle: textInputButtonTitle
         ))
-        let sender = SNSPayload(userInfo: request.content.userInfo).flatMap { sender(for: request, payload: $0) }
+        // Named apart from sender(for:payload:): a local `sender` shadowing it
+        // in its own initializer crashes older compilers (Xcode 26).
+        let from: SNSPayload.Sender? = SNSPayload(userInfo: request.content.userInfo)
+            .flatMap { payload in self.sender(for: request, payload: payload) }
         let work = Unchecked((request, processor))
         Task {
             let (request, processor) = work.value
-            var content: UNNotificationContent = await processor.process(request.content, budget: budget) { best in
-                self.pending.update { $0.best = best }
+            let processed = await processor.process(request.content, budget: budget) { (best: UNNotificationContent) in
+                self.offer(best)
             }
-            if let sender {
-                content = await self.communication(content, from: sender, budget: budget)
+            var content: UNNotificationContent = processed
+            if let from {
+                content = await self.communication(processed, from: from, budget: budget)
             }
             self.deliver(content)
+        }
+    }
+
+    /// Keeps the most complete content so far, for expiry.
+    private func offer(_ best: UNNotificationContent) {
+        pending.update { (state: inout Pending) -> Void in
+            state.best = best
         }
     }
 
