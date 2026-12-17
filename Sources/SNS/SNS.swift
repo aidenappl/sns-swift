@@ -95,7 +95,7 @@ public enum SNS {
     /// The install id: SNS's id for this app on this device (a UUID). It
     /// survives a reinstall.
     public static var installId: String {
-        get async throws { try await core.installId }
+        get async throws { try await core.installId() }
     }
 
     /// Asks for notification permission and registers for push when it is
@@ -181,7 +181,6 @@ struct HeadlessDevice: DeviceEnvironment {
         snap.appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         snap.appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         snap.locale = Locale.current.identifier(.bcp47)
-        snap.languages = Locale.preferredLanguages
         snap.timezone = TimeZone.current.identifier
         return snap
     }

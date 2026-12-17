@@ -2,13 +2,35 @@ import Foundation
 @testable import SNS
 import SNSProto
 
-/// In-memory Keychain.
+/// In-memory Keychain. `locked` is the device before its first unlock:
+/// every read and write fails as `errSecInteractionNotAllowed` does.
 final class MemorySecureStore: SecureStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: String] = [:]
+    private var isLocked = false
 
-    func string(for key: String) -> String? { lock.withLock { values[key] } }
-    func set(_ value: String?, for key: String) { lock.withLock { values[key] = value } }
+    var locked: Bool {
+        get { lock.withLock { isLocked } }
+        set { lock.withLock { isLocked = newValue } }
+    }
+
+    func string(for key: String) throws -> String? {
+        try lock.withLock {
+            if isLocked { throw SecureStoreUnavailable(status: -25308) }
+            return values[key]
+        }
+    }
+
+    func set(_ value: String?, for key: String) throws {
+        try lock.withLock {
+            if isLocked { throw SecureStoreUnavailable(status: -25308) }
+            values[key] = value
+        }
+    }
+
+    /// The stored value, whatever the lock (for assertions).
+    func peek(_ key: String) -> String? { lock.withLock { values[key] } }
+    func put(_ value: String?, _ key: String) { lock.withLock { values[key] = value } }
 }
 
 /// In-memory defaults. `wipe` is what a reinstall does to them.
@@ -71,7 +93,7 @@ final class FakeDevice: DeviceEnvironment, @unchecked Sendable {
 }
 
 /// SNS as the device API behaves: creates installs, checks tokens, records
-/// calls.
+/// calls, and refuses with sns-api's messages.
 final class FakeSNS: SDKTransport, @unchecked Sendable {
     struct Call {
         var method: String
@@ -85,6 +107,16 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
     private(set) var calls: [Call] = []
     /// Fails the next calls with this error.
     var failures: [SDKError] = []
+    /// The app ids SNS knows.
+    var apps: Set<String> = ["sns_test_app"]
+    /// Every new install id is refused as already known.
+    var everyIdKnown = false
+    /// Identify refuses the identity token.
+    var refuseIdentity = false
+
+    static let msgUnknownApp = "unknown app id in X-SNS-App"
+    static let msgKnown = "this install_id already exists and can't be claimed without its install token: start a new install id"
+    static let msgBadToken = "invalid install token: start a new install id"
 
     func knownInstall(_ id: String) { lock.withLock { installs[id] = "sni_test_other" } }
     func seed(_ id: String, token: String) { lock.withLock { installs[id] = token } }
@@ -104,7 +136,7 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
     private func check(_ installId: String, _ creds: SDKCredentials) throws {
         try lock.withLock {
             guard let token = creds.installToken, installs[installId] == token else {
-                throw SDKError.unauthenticated
+                throw SDKError.unauthenticated(Self.msgBadToken)
             }
         }
     }
@@ -115,7 +147,8 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
         var res = Sns_V1_ReportStateResponse()
         let existing = lock.withLock { installs[req.installID] }
         if creds.installToken == nil {
-            guard existing == nil else { throw SDKError.unauthenticated }
+            guard apps.contains(creds.appId) else { throw SDKError.unauthenticated(Self.msgUnknownApp) }
+            guard existing == nil, !everyIdKnown else { throw SDKError.unauthenticated(Self.msgKnown) }
             let token: String = lock.withLock {
                 tokenSeq += 1
                 let token = "sni_test_\(tokenSeq)"
@@ -140,6 +173,9 @@ final class FakeSNS: SDKTransport, @unchecked Sendable {
     func identify(_ req: Sns_V1_IdentifyRequest, _ creds: SDKCredentials) async throws {
         try record("Identify", creds, req)
         try check(req.installID, creds)
+        if refuseIdentity {
+            throw SDKError.unauthenticated("identity token refused: expired")
+        }
     }
 
     func logout(_ req: Sns_V1_LogoutRequest, _ creds: SDKCredentials) async throws {
@@ -170,11 +206,12 @@ struct Harness {
     let lines = LogLines()
     let core: SNSCore
 
-    init(secure: MemorySecureStore = MemorySecureStore(), store: MemoryStore = MemoryStore()) {
+    init(secure: MemorySecureStore = MemorySecureStore(), store: MemoryStore = MemoryStore(),
+         appId: String = "sns_test_app") {
         self.secure = secure
         self.store = store
         let lines = self.lines
-        core = SNSCore(.init(appId: "sns_test_app", transport: sns, secure: secure, store: store, clock: clock,
+        core = SNSCore(.init(appId: appId, transport: sns, secure: secure, store: store, clock: clock,
                              environment: device, log: SNSLog { _, line in lines.append(line) },
                              sdkVersion: "0.1.0-test"))
     }

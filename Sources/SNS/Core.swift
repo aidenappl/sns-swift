@@ -40,6 +40,11 @@ actor SNSCore {
 
     private let deps: Dependencies
     private var tail: Task<Void, Never>?
+    /// The install was reset in this process: never twice, so a refusal that
+    /// a new install doesn't cure can't churn install ids.
+    private var resetThisProcess = false
+    /// SNS doesn't know the configured app id: nothing more is sent.
+    private var appUnknown = false
 
     init(_ deps: Dependencies) {
         self.deps = deps
@@ -47,31 +52,78 @@ actor SNSCore {
 
     // MARK: - The install
 
+    private func readSecure(_ key: String) throws -> String? {
+        do {
+            return try deps.secure.string(for: key)
+        } catch {
+            throw SDKError.keychainUnavailable
+        }
+    }
+
+    private func writeSecure(_ value: String?, _ key: String) throws {
+        do {
+            try deps.secure.set(value, for: key)
+        } catch {
+            throw SDKError.keychainUnavailable
+        }
+    }
+
     /// The install id: a lowercase UUID in the Keychain, made on first use.
     /// It survives a reinstall (the Keychain does) and changes only when
-    /// SNS refuses it (`resetInstall`).
-    var installId: String {
-        if let id = deps.secure.string(for: Key.installId) {
+    /// SNS refuses it (`refused`). Minted only when the Keychain says there
+    /// is none: an unreadable Keychain (before first unlock) throws
+    /// `keychainUnavailable` instead, so a locked launch can't orphan the
+    /// real install.
+    func installId() throws -> String {
+        if let id = try readSecure(Key.installId) {
             return id
         }
         let id = UUID().uuidString.lowercased()
-        deps.secure.set(id, for: Key.installId)
+        try writeSecure(id, Key.installId)
         return id
     }
 
-    private var credentials: SDKCredentials {
-        SDKCredentials(appId: deps.appId, installToken: deps.secure.string(for: Key.installToken))
+    private func credentials() throws -> SDKCredentials {
+        SDKCredentials(appId: deps.appId, installToken: try readSecure(Key.installToken))
     }
 
-    /// Starts over with a new install id: SNS refused the old one (its token
-    /// was lost, or the install is gone). Whatever SNS knew about the old
-    /// install (push subscription, user link) must be sent again.
-    private func resetInstall() {
-        deps.log.info("install refused by SNS: starting a new install")
-        deps.secure.set(nil, for: Key.installToken)
-        deps.secure.set(UUID().uuidString.lowercased(), for: Key.installId)
+    /// SNS refused a call's credentials with `message`. Decides whether the
+    /// install starts over (true: the caller may retry once):
+    ///
+    /// - an unknown app id (no token sent): a configuration error. Logged
+    ///   once, and nothing more is sent in this process;
+    /// - an install id SNS already knows (no token sent), or a refused
+    ///   install token: a new install id, at most once per process;
+    /// - a refused identity token, or anything else: not the install's
+    ///   fault, so no reset.
+    private func refused(_ message: String, hadToken: Bool) -> Bool {
+        if !hadToken && message.contains("unknown app id") {
+            if !appUnknown {
+                deps.log.error("SNS doesn't know this app id: check SNS.configure(appId:). Nothing is sent until it is fixed")
+            }
+            appUnknown = true
+            return false
+        }
+        let installRefused = hadToken ? !message.hasPrefix("identity token refused") : message.contains("already exists")
+        guard installRefused else {
+            return false
+        }
+        guard !resetThisProcess else {
+            deps.log.error("install refused again: no new install until the next launch")
+            return false
+        }
+        resetThisProcess = true
+        do {
+            deps.log.info("install refused by SNS: starting a new install")
+            try writeSecure(nil, Key.installToken)
+            try writeSecure(UUID().uuidString.lowercased(), Key.installId)
+        } catch {
+            return false
+        }
+        // Whatever SNS knew about the old install must be sent again.
         deps.store.set(nil, for: Key.reported)
         deps.store.set(nil, for: Key.pushSent)
+        return true
     }
 
     /// Runs op after every earlier one finished, in order.
@@ -95,7 +147,7 @@ actor SNSCore {
             // Defaults are wiped by a reinstall; the Keychain is not. The
             // same install id reports again, which SNS records as a
             // reinstall. The push token is new after a reinstall: send it.
-            if deps.secure.string(for: Key.installId) != nil {
+            if case .some(.some) = try? deps.secure.string(for: Key.installId) {
                 deps.log.info("reinstall detected: keeping the install id")
             }
             deps.store.set(nil, for: Key.pushSent)
@@ -110,13 +162,16 @@ actor SNSCore {
     }
 
     /// The app came to the foreground: a session starts, and the state is
-    /// reported if it changed (settings may have changed meanwhile).
+    /// reported if it changed (settings may have changed meanwhile). A push
+    /// subscription that couldn't be sent earlier (a locked Keychain) goes
+    /// now.
     func foreground() async {
         if load(OpenSession.self, Key.openSession) == nil {
             let now = deps.clock.now()
             save(OpenSession(id: UUIDv7.string(at: now), startedAt: now), Key.openSession)
         }
         await report(force: false)
+        _ = try? await serial { [self] in try await self.upsertNow() }
     }
 
     /// The app went to the background: the session ends and is reported.
@@ -142,6 +197,17 @@ actor SNSCore {
     }
 
     private func reportNow(force: Bool) async throws {
+        if appUnknown {
+            throw SDKError.unknownApp
+        }
+        let creds: SDKCredentials
+        do {
+            _ = try installId()
+            creds = try credentials()
+        } catch {
+            deps.log.info("Keychain unavailable (before first unlock?): the state report waits for the next foreground")
+            throw error
+        }
         let device = await deps.environment.device()
         let permission = await deps.environment.permission()
         let now = deps.clock.now()
@@ -149,31 +215,36 @@ actor SNSCore {
             .filter { now.timeIntervalSince($0.startedAt) <= Self.sessionMaxAge }
         let batch = Array(sessions.prefix(Self.sessionsPerReport))
         let fingerprint = Reported(device: Fingerprint(device), permission: permission)
-        if !force, batch.isEmpty, credentials.installToken != nil,
+        if !force, batch.isEmpty, creds.installToken != nil,
            load(Reported.self, Key.reported) == fingerprint {
             return
         }
 
-        func request() -> Sns_V1_ReportStateRequest {
+        func send(_ creds: SDKCredentials) async throws -> Sns_V1_ReportStateResponse {
             var req = Sns_V1_ReportStateRequest()
-            req.installID = installId
+            req.installID = try installId()
             req.platform = .ios
             req.device = device.proto(sdkVersion: deps.sdkVersion)
             req.permission = permission.proto
             req.sessions = batch.map(\.proto)
             req.vendorID = device.vendorId ?? ""
-            return req
+            return try await deps.transport.reportState(req, creds)
         }
         let res: Sns_V1_ReportStateResponse
         do {
-            res = try await deps.transport.reportState(request(), credentials)
-        } catch SDKError.unauthenticated {
-            // An install id SNS knows but this token doesn't open (or no
-            // token at all): start a new install, once.
-            resetInstall()
+            res = try await send(creds)
+        } catch SDKError.unauthenticated(let message) {
+            guard refused(message, hadToken: creds.installToken != nil) else {
+                if appUnknown { throw SDKError.unknownApp }
+                deps.log.error("state report refused: \(message)")
+                throw SDKError.unauthenticated(message)
+            }
             do {
-                res = try await deps.transport.reportState(request(), credentials)
+                res = try await send(try credentials())
             } catch {
+                if case SDKError.unauthenticated(let again) = error {
+                    _ = refused(again, hadToken: false)
+                }
                 deps.log.error("state report failed after a new install: \(Self.describe(error))")
                 throw error
             }
@@ -182,7 +253,12 @@ actor SNSCore {
             throw error
         }
         if !res.installToken.isEmpty {
-            deps.secure.set(res.installToken, for: Key.installToken)
+            do {
+                try writeSecure(res.installToken, Key.installToken)
+            } catch {
+                deps.log.error("install created but its token couldn't be stored in the Keychain")
+                throw error
+            }
             deps.log.info("install created")
         }
         save(fingerprint, Key.reported)
@@ -227,10 +303,14 @@ actor SNSCore {
     /// UpsertSubscription when the token, environment or opt-in changed
     /// since the last one SNS accepted.
     private func upsertNow() async throws {
+        if appUnknown {
+            throw SDKError.unknownApp
+        }
         guard let data = deps.store.data(for: Key.pushToken), let token = String(data: data, encoding: .utf8) else {
             return
         }
-        guard credentials.installToken != nil else {
+        let creds = try credentials()
+        guard creds.installToken != nil else {
             return // the install is created first (reportNow upserts after)
         }
         let environment = await deps.environment.device().pushEnvironment
@@ -239,7 +319,7 @@ actor SNSCore {
             return
         }
         var req = Sns_V1_UpsertSubscriptionRequest()
-        req.installID = installId
+        req.installID = try installId()
         req.token = token
         req.platform = .ios
         req.tokenKind = .apnsDevice
@@ -252,7 +332,15 @@ actor SNSCore {
             req.optedIn = optedIn
         }
         do {
-            _ = try await deps.transport.upsertSubscription(req, credentials)
+            _ = try await deps.transport.upsertSubscription(req, creds)
+        } catch SDKError.unauthenticated(let message) {
+            deps.log.error("push registration refused: \(message)")
+            if refused(message, hadToken: true) {
+                // A new install, then its subscription (reportNow upserts).
+                try await reportNow(force: true)
+                return
+            }
+            throw SDKError.unauthenticated(message)
         } catch {
             deps.log.error("push registration failed: \(Self.describe(error))")
             throw error
@@ -268,32 +356,56 @@ actor SNSCore {
         guard let externalId = IdentityToken.subject(of: identityToken) else {
             throw SDKError.misuse("the identity token is not a JWT with a sub claim")
         }
-        try await serial { [self] in
-            try await self.ensureInstall()
+        try await authed { core, installId, creds in
             var req = Sns_V1_IdentifyRequest()
-            req.installID = await self.installId
+            req.installID = installId
             req.externalID = externalId
             req.identityToken = identityToken
-            try await self.deps.transport.identify(req, await self.credentials)
+            try await core.deps.transport.identify(req, creds)
         }
     }
 
     /// Unlinks the install from its user; the device stays tracked.
     func logout() async throws {
-        try await serial { [self] in
-            try await self.ensureInstall()
+        try await authed { core, installId, creds in
             var req = Sns_V1_LogoutRequest()
-            req.installID = await self.installId
-            try await self.deps.transport.logout(req, await self.credentials)
+            req.installID = installId
+            try await core.deps.transport.logout(req, creds)
+        }
+    }
+
+    /// A call that needs the install's token, in order with the others: the
+    /// install is created first if needed. A refused install token starts a
+    /// new install (once) and the error is thrown, for the app to retry.
+    private func authed(_ call: @escaping AuthedCall) async throws {
+        try await serial { [self] in try await self.authedNow(call) }
+    }
+
+    typealias AuthedCall = @Sendable (SNSCore, String, SDKCredentials) async throws -> Void
+
+    private func authedNow(_ call: AuthedCall) async throws {
+        try await ensureInstall()
+        let installId = try installId()
+        let creds = try credentials()
+        do {
+            try await call(self, installId, creds)
+        } catch SDKError.unauthenticated(let message) {
+            if refused(message, hadToken: true) {
+                try? await reportNow(force: true)
+            }
+            throw SDKError.unauthenticated(message)
         }
     }
 
     /// The install must exist before anything but ReportState.
     private func ensureInstall() async throws {
-        if credentials.installToken == nil {
+        if appUnknown {
+            throw SDKError.unknownApp
+        }
+        if try credentials().installToken == nil {
             try await reportNow(force: true)
         }
-        if credentials.installToken == nil {
+        if try credentials().installToken == nil {
             throw SDKError.unavailable("the install is not registered yet")
         }
     }
@@ -306,10 +418,12 @@ actor SNSCore {
         await deps.environment.setBadge(0)
         save(0, Key.badge)
         _ = try? await serial { [self] in
-            guard await self.credentials.installToken != nil else { return }
-            var req = Sns_V1_ResetBadgeRequest()
-            req.installID = await self.installId
-            try await self.deps.transport.resetBadge(req, await self.credentials)
+            guard !(await self.appUnknown), try await self.credentials().installToken != nil else { return }
+            try await self.authedNow { core, installId, creds in
+                var req = Sns_V1_ResetBadgeRequest()
+                req.installID = installId
+                try await core.deps.transport.resetBadge(req, creds)
+            }
         }
     }
 
@@ -327,7 +441,9 @@ actor SNSCore {
     /// a credential or an id.
     static func describe(_ error: Error) -> String {
         switch error {
-        case SDKError.unauthenticated: return "unauthenticated"
+        case SDKError.unauthenticated(let msg): return "unauthenticated: \(msg)"
+        case SDKError.keychainUnavailable: return "Keychain unavailable"
+        case SDKError.unknownApp: return "unknown app id"
         case SDKError.rejected(let msg): return "rejected: \(msg)"
         case SDKError.unavailable(let msg): return "unavailable: \(msg)"
         case SDKError.misuse(let msg): return "misuse: \(msg)"

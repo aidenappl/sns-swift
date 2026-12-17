@@ -38,11 +38,24 @@ the protos are `aidenappl/sns-proto`.
   shared access group); everything else in `DefaultsStore` (the App Group's
   when set). The Keychain survives a reinstall and defaults don't: that is
   how a reinstall is detected (`SNSCore.start`).
+- **Never mint on an unreadable Keychain.** `SecureStore.string(for:)`
+  returns nil only for "no such item" and throws `SecureStoreUnavailable`
+  when the Keychain can't answer (`errSecInteractionNotAllowed` before the
+  first unlock, e.g. a background push launch). The core then skips the
+  report or subscription and retries on the next foreground; it never mints
+  an install id it couldn't check for, which would orphan the real install.
 - **Install rules (the device API).** Only `ReportState` may go without a
   token, and only to create an install. Every other call carries
-  `Authorization: Bearer sni_…` and the matching `install_id`. An
-  `unauthenticated` answer means start a new install id (`resetInstall`),
-  once. Only the app creates installs; extensions only read the token.
+  `Authorization: Bearer sni_…` and the matching `install_id`. Only the app
+  creates installs; extensions only read the token.
+- **Refusals (`SNSCore.refused`).** An `unauthenticated` answer starts a new
+  install id only when the request carried an install token (except
+  `identity token refused: …`, which is the app's JWT, not the install), or
+  when SNS says the install id `already exists`; and at most once per
+  process. `unknown app id in X-SNS-App` is a configuration error: logged
+  once, nothing more sent in that process, and the install id kept. The
+  matching relies on sns-api's messages (`middleware/sdk.middleware.go`,
+  `services/sdk.service.go`); keep `FakeSNS` in step with them.
 - **One call at a time.** `SNSCore.serial` runs SNS calls in order so two
   triggers can't both create an install.
 - **Test fixtures** use `sns_test_…`/`sni_test_…` values and JWTs built at run
@@ -68,8 +81,11 @@ compiles the UIKit code.
 
 ## Gaps
 
-- `languages` is collected (`DeviceSnapshot.languages`) but sns.v1's
-  `DeviceInfo` has no field for it yet, so it is not sent.
+- **Languages are not reported.** sns.v1's `DeviceInfo` has no field for
+  them, and the locale is enough for now, so the SDK doesn't collect them.
+- **The push environment rides on `UpsertSubscription.environment`**
+  (from `embedded.mobileprovision`), not on `DeviceInfo`, which has no
+  field for it. That is by design: the environment belongs to the token.
 - Event tracking (opened, actions, outcomes, the durable queue) and the
   notification service extension are later APL-629 work.
 

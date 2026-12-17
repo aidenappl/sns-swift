@@ -19,8 +19,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(req.device.timezone, "America/Los_Angeles")
         XCTAssertEqual(req.vendorID, "00000000-0000-4000-8000-00000000f00d")
         XCTAssertEqual(req.permission.status, .notDetermined)
-        XCTAssertEqual(env.secure.string(for: SNSCore.Key.installToken), "sni_test_1")
-        XCTAssertEqual(env.secure.string(for: SNSCore.Key.installId), req.installID)
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installToken), "sni_test_1")
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installId), req.installID)
         XCTAssertEqual(env.device.registrations, 0, "no push registration without permission")
     }
 
@@ -29,13 +29,13 @@ final class CoreTests: XCTestCase {
         let store = MemoryStore()
         let first = Harness(secure: secure, store: store)
         await first.core.start()
-        let installId = try XCTUnwrap(secure.string(for: SNSCore.Key.installId))
+        let installId = try XCTUnwrap(secure.peek(SNSCore.Key.installId))
 
         // A reinstall wipes defaults but not the Keychain.
         store.wipe()
         let second = Harness(secure: secure, store: store)
         // SNS has the install, with the token the Keychain kept.
-        let token = try XCTUnwrap(secure.string(for: SNSCore.Key.installToken))
+        let token = try XCTUnwrap(secure.peek(SNSCore.Key.installToken))
         second.sns.seed(installId, token: token)
         await second.core.start()
 
@@ -50,7 +50,7 @@ final class CoreTests: XCTestCase {
     func testRefusedInstallStartsANewOne() async throws {
         let env = Harness()
         // The Keychain kept an install id but lost its token; SNS knows it.
-        env.secure.set("11111111-1111-4111-8111-111111111111", for: SNSCore.Key.installId)
+        env.secure.put("11111111-1111-4111-8111-111111111111", SNSCore.Key.installId)
         env.sns.knownInstall("11111111-1111-4111-8111-111111111111")
         await env.core.start()
 
@@ -58,8 +58,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(reports.count, 2)
         let retry = try XCTUnwrap(reports[1].message as? Sns_V1_ReportStateRequest)
         XCTAssertNotEqual(retry.installID, "11111111-1111-4111-8111-111111111111")
-        XCTAssertEqual(env.secure.string(for: SNSCore.Key.installId), retry.installID)
-        XCTAssertNotNil(env.secure.string(for: SNSCore.Key.installToken))
+        XCTAssertEqual(env.secure.peek(SNSCore.Key.installId), retry.installID)
+        XCTAssertNotNil(env.secure.peek(SNSCore.Key.installToken))
     }
 
     func testSessionsAreReportedOnBackground() async throws {
@@ -218,14 +218,14 @@ final class CoreTests: XCTestCase {
 
     func testLogsNeverCarryIdsOrTokens() async throws {
         let env = Harness()
-        env.secure.set("11111111-1111-4111-8111-111111111111", for: SNSCore.Key.installId)
+        env.secure.put("11111111-1111-4111-8111-111111111111", SNSCore.Key.installId)
         env.sns.knownInstall("11111111-1111-4111-8111-111111111111")
         await env.core.start()
         await env.core.registerToken(Data([0xAB, 0xCD]))
         env.sns.failures = [.unavailable("offline")]
         try? await env.core.identify(identityToken: Self.jwt(sub: "user-42"))
 
-        let installId = try XCTUnwrap(env.secure.string(for: SNSCore.Key.installId))
+        let installId = try XCTUnwrap(env.secure.peek(SNSCore.Key.installId))
         let secrets = ["11111111", installId, "sni_test", "abcd", "user-42", "f00d"]
         for line in env.lines.all {
             for secret in secrets {
