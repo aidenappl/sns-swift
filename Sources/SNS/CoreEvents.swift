@@ -1,5 +1,7 @@
 import Foundation
-import SNSProto
+#if canImport(SNSProto)
+import SNSProto // SwiftPM. CocoaPods compiles the generated code into SNS itself.
+#endif
 
 /// Runs work later: the debounced flush after an event, and retries after
 /// a failed one. Tests run the work by hand.
