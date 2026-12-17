@@ -29,6 +29,7 @@ the protos are `aidenappl/sns-proto`.
 | `Sources/SNS/Extension/Media.swift` | `MediaFormat` (types and Apple's size limits), `URLSessionMediaFetcher` (stops past the limit), `TimeBudget`. |
 | `Sources/SNS/Extension/Categories.swift` | `SNSCategories` (hashed ids, `.customDismissAction`, LRU cap), `CategoryRegistry`, `SNS.setAppCategories`, `BadgeMath`. |
 | `Sources/SNS/PrivacyInfo.xcprivacy` | The privacy manifest. Update it when the SDK collects something new. |
+| `Examples/SNSSample/` | A minimal app and service extension on the local package (`../..`). A hand-written objectVersion 77 project with folder-synchronized groups: new files in `SNSSample/` or `NotificationService/` join their target without project edits. |
 | `Tests/SNSTests/` | XCTest on macOS against fakes (`Fakes.swift`): `FakeSNS` enforces the device API's credential and TrackEvents rules; `ManualScheduler` runs timers by hand. `ExtensionTests` fakes the fetcher and the category registry. |
 
 ## Rules
@@ -127,9 +128,14 @@ swift-protobuf versions at or above the plugins'.
 ```sh
 swift test
 xcodebuild -scheme SNS -destination 'generic/platform=iOS' build
+xcodebuild -project Examples/SNSSample/SNSSample.xcodeproj -scheme SNSSample \
+  -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Never boot a simulator for this repo's checks; the generic iOS destination
+The sample's extension builds with `APPLICATION_EXTENSION_API_ONLY`, so its
+build is also the check that `SNS` stays extension-safe: anything using
+`UIApplication.shared` must be `@available(iOSApplicationExtension,
+unavailable)`. Never boot a simulator for this repo's checks; the generic iOS destination
 compiles the UIKit code.
 
 ## Gaps
